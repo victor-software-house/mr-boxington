@@ -1,0 +1,33 @@
+name: Fork CI
+
+# The upstream workflows are disabled in this fork, which keeps its patches on
+# downstream. This checks the crate the source patches change; the release
+# run builds mbx itself for each tarball.
+on:
+  push:
+    branches: [downstream]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Verify
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Format
+        run: cargo fmt --all --check
+      - name: Lint
+        run: cargo clippy --locked -p mbx-cache-core --all-targets -- -D warnings
+      - name: Test
+        run: cargo test --locked -p mbx-cache-core --lib

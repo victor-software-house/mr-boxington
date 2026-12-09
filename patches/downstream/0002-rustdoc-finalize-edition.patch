@@ -1,0 +1,101 @@
+rustdoc-finalize-edition
+
+From: Victor Araújo <victor@victor-software-house.com>
+
+Downstream-Reason: Forward --edition on rustdoc --merge=finalize (defaulting to 2015 when absent) so nightly rustdoc does not warn once per documented crate.
+Upstream-Status: not-submitted
+Drop-When: Upstream mbx forwards --edition on rustdoc --merge=finalize.
+---
+ crates/mbx/src/rustdoc.rs |   60 ++++++++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 59 insertions(+), 1 deletion(-)
+
+diff --git a/crates/mbx/src/rustdoc.rs b/crates/mbx/src/rustdoc.rs
+index ac38c6173c2906167412702a3c6437d168968e36..ea2d677b451db758cc44439981b1b1ef1ff9fba4 100644
+--- a/crates/mbx/src/rustdoc.rs
++++ b/crates/mbx/src/rustdoc.rs
+@@ -740,7 +740,14 @@ fn finalize(rustdoc: &OsStr, invocation: &Invocation) -> Result<()> {
+         .args(["-Zunstable-options", "--merge=finalize", "-o"])
+         .arg(&invocation.output);
+     prepare_command(&mut command);
+-    command.args(finalize_arguments(&invocation.arguments));
++    let finalize_args = finalize_arguments(&invocation.arguments);
++    if !has_edition_argument(&finalize_args) {
++        // Nightly rustdoc warns when `--edition` is omitted, even on
++        // `--merge=finalize`. Match its default explicitly when the crate
++        // invocation itself did not pass one.
++        command.arg("--edition=2015");
++    }
++    command.args(finalize_args);
+     for part in parts {
+         command.arg("--include-parts-dir").arg(part);
+     }
+@@ -773,6 +780,7 @@ fn prepare_command(command: &mut Command) {
+ 
+ fn finalize_arguments(arguments: &[OsString]) -> Vec<OsString> {
+     const WITH_VALUE: &[&str] = &[
++        "--edition",
+         "--resource-suffix",
+         "--static-root-path",
+         "--extend-css",
+@@ -806,6 +814,13 @@ fn finalize_arguments(arguments: &[OsString]) -> Vec<OsString> {
+     selected
+ }
+ 
++fn has_edition_argument(arguments: &[OsString]) -> bool {
++    arguments.iter().any(|arg| {
++        let text = arg.to_string_lossy();
++        text == "--edition" || text.starts_with("--edition=")
++    })
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+@@ -900,4 +915,47 @@ mod tests {
+             ]
+         );
+     }
++
++    #[test]
++    fn finalize_preserves_edition_in_both_forms() {
++        let separate = vec![
++            "--crate-name".into(),
++            "widget".into(),
++            "--edition".into(),
++            "2024".into(),
++            "src/lib.rs".into(),
++        ];
++        assert_eq!(
++            finalize_arguments(&separate),
++            vec![OsString::from("--edition"), OsString::from("2024")]
++        );
++
++        let attached = vec![
++            "--crate-name".into(),
++            "widget".into(),
++            "--edition=2024".into(),
++            "src/lib.rs".into(),
++        ];
++        assert_eq!(
++            finalize_arguments(&attached),
++            vec![OsString::from("--edition=2024")]
++        );
++    }
++
++    #[test]
++    fn has_edition_argument_detects_both_forms_and_absence() {
++        assert!(has_edition_argument(&finalize_arguments(&[
++            "--edition".into(),
++            "2024".into(),
++        ])));
++        assert!(has_edition_argument(&finalize_arguments(&[
++            "--edition=2024".into(),
++        ])));
++        assert!(!has_edition_argument(&finalize_arguments(&[
++            "--resource-suffix=abc".into(),
++        ])));
++        assert!(!has_edition_argument(&finalize_arguments(&[
++            "--edition".into(),
++        ])));
++    }
+ }
