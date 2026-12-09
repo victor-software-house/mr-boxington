@@ -1,0 +1,95 @@
+name: vsh release
+
+# Builds the downstream mbx for the targets our CI and boxes run and publishes
+# them as an immutable release, in the asset layout mr-boxington-action reads:
+# mbx-<target>.tar.gz holding the mbx binary at its root.
+
+permissions: {}
+
+on:
+  push:
+    tags: ["v*-vsh.*"]
+
+concurrency:
+  group: vsh-release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            runner: ubuntu-24.04
+          - target: aarch64-unknown-linux-musl
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the musl toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+      - name: Install the Rust target
+        env:
+          TARGET: ${{ matrix.target }}
+        run: rustup target add "$TARGET"
+      - name: Build
+        env:
+          TARGET: ${{ matrix.target }}
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CC_aarch64_unknown_linux_musl: musl-gcc
+        run: cargo build --release --locked --package mbx --target "$TARGET"
+      - name: Check the version matches the tag
+        env:
+          TARGET: ${{ matrix.target }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          version=$("target/$TARGET/release/mbx" --version)
+          case "$version" in
+            *" ${TAG#v}"*) echo "$version" ;;
+            *) echo "mbx reports '$version', not ${TAG#v}" >&2; exit 1 ;;
+          esac
+      - name: Package
+        env:
+          TARGET: ${{ matrix.target }}
+        run: tar -C "target/$TARGET/release" -czf "mbx-$TARGET.tar.gz" mbx
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mbx-${{ matrix.target }}
+          path: mbx-${{ matrix.target }}.tar.gz
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: mbx-*
+          merge-multiple: true
+          path: dist
+      # Assets go up on a draft, because a published release is immutable and
+      # takes no more assets.
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release create "$TAG" --verify-tag --draft --title "$TAG" --notes "Downstream mbx; patches/fork.yaml lists each change from upstream."
+          gh release upload "$TAG" dist/*.tar.gz
+          gh release edit "$TAG" --draft=false
