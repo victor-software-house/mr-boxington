@@ -1,0 +1,539 @@
+s3-compact-transfers
+
+From: Victor Araújo <victor@victor-software-house.com>
+
+Downstream-Reason: Default S3 remote cache uploads to zstd compression (level 3, Content-Encoding: zstd) on canonical layout v1, probe existing blobs and action results with HEAD before compressing or sending conditional PUTs to avoid Cloudflare R2 Class A 412 charges, and raise blob lifecycle renewal age to 24 hours.
+Upstream-Status: not-submitted
+Drop-When: Upstream mbx defaults S3 uploads to zstd and probes with HEAD before create-only PUTs.
+---
+ crates/mbx-cache-core/src/remote_s3.rs       |  128 ++++++++++++++--------
+ crates/mbx-cache-core/src/remote_s3_tests.rs |  154 ++++++++++++++++++++------
+ crates/mbx-cache-core/src/upload_timer.rs    |    4 +
+ crates/mbx/src/config.rs                     |   14 +-
+ crates/mbx/src/remote.rs                     |    4 -
+ docs/remote-cache.md                         |   12 +-
+ 6 files changed, 223 insertions(+), 93 deletions(-)
+
+diff --git a/crates/mbx-cache-core/src/remote_s3.rs b/crates/mbx-cache-core/src/remote_s3.rs
+index efa866b93a2e2407ede46bedfc94d9a24b3212ba..d7cf147943a0033b1fc3c0a38fe6109cd0efa211 100644
+--- a/crates/mbx-cache-core/src/remote_s3.rs
++++ b/crates/mbx-cache-core/src/remote_s3.rs
+@@ -67,16 +67,13 @@ const RENEWAL_RETRY: Duration = Duration::from_secs(30);
+ /// rewrites it.
+ ///
+ /// An age-based lifecycle rule expires an object a fixed time after its last
+-/// write. A create-only write that finds the blob there does not move that
+-/// time, so without a rewrite a blob shared by many builds would expire under
+-/// results published long after it. Rewriting only old blobs bounds what a new
+-/// result can outlive its blobs by, at about one extra write per shared blob per
+-/// hour; builds that find the same old blob at once each write it. Lifecycle
+-/// rules count in days.
+-const BLOB_RENEWAL_AGE: Duration = Duration::from_secs(60 * 60);
++/// write. Checking recency with `HEAD` before writing avoids rewriting shared
++/// blobs on every build while keeping their age bounded well inside typical
++/// multi-day lifecycle rules.
++const BLOB_RENEWAL_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+ 
+ /// Default zstd compression level for S3 blobs.
+-pub const DEFAULT_S3_COMPRESSION_LEVEL: i32 = 1;
++pub const DEFAULT_S3_COMPRESSION_LEVEL: i32 = 3;
+ /// Minimum zstd compression level accepted for S3 blobs.
+ pub const MIN_S3_COMPRESSION_LEVEL: i32 = 1;
+ /// Maximum zstd compression level accepted for S3 blobs.
+@@ -87,9 +84,9 @@ pub const MAX_S3_COMPRESSION_LEVEL: i32 = 22;
+ #[strum(serialize_all = "kebab-case")]
+ pub enum S3Compression {
+     /// Store blobs uncompressed.
+-    #[default]
+     None,
+     /// Compress uploaded blobs with zstd and record `Content-Encoding: zstd`.
++    #[default]
+     Zstd,
+ }
+ 
+@@ -895,12 +892,20 @@ impl S3RemoteCache {
+     }
+ 
+     pub(crate) async fn put_action_result(&self, result: &RemoteActionResult) -> Result<()> {
++        if self.credentials.is_anonymous() {
++            bail!("a remote object store read without credentials is read-only");
++        }
+         let url = self.object_url(ObjectKind::ActionResult, &result.action)?;
+         let body = serde_json::to_vec(result)?;
+         retry_async_within(Some(&self.write_stall), "PUT", &url, self.retries, || {
+-            // Storing the same record twice is not an error: the key is its
+-            // content address, so an existing object already holds these bytes.
+-            self.write_attempt(async { self.put_create(&url, &body).await.map(drop) })
++            // Check presence with HEAD first so existing content-addressed
++            // results skip a Class A conditional PUT on stores like R2.
++            self.write_attempt(async {
++                if self.holds(&url).await? {
++                    return Ok(());
++                }
++                self.put_create(&url, &body).await.map(drop)
++            })
+         })
+         .await
+     }
+@@ -1128,8 +1133,21 @@ impl S3RemoteCache {
+ 
+     pub(crate) async fn put_blob(&self, upload: &BlobUpload) -> Result<()> {
+         upload.digest.validate()?;
++        if self.credentials.is_anonymous() {
++            bail!("a remote object store read without credentials is read-only");
++        }
+         let url = self.object_url(ObjectKind::Blob, &upload.digest)?;
+         self.write_stall.check()?;
++        // Probe with HEAD before compressing or sending a conditional PUT so
++        // an already-cached recent blob costs zero Class A writes and zero
++        // compression CPU or staging I/O.
++        let held = retry_async_within(Some(&self.write_stall), "HEAD", &url, self.retries, || {
++            self.write_attempt(self.probe_blob_for_upload(&url))
++        })
++        .await?;
++        if matches!(held, HeldBlob::Recent) {
++            return Ok(());
++        }
+         let prepared = PreparedBlob::prepare(
+             &upload.source,
+             &upload.digest,
+@@ -1137,43 +1155,61 @@ impl S3RemoteCache {
+             self.compression_level,
+         )
+         .await?;
+-        retry_async_within(Some(&self.write_stall), "PUT", &url, self.retries, || {
+-            self.write_attempt(async {
+-                if self.create_blob(&url, &prepared).await? {
+-                    return Ok(());
+-                }
+-                // The blob is stored, which is what this upload is for, so
+-                // failing to keep it young is not the upload failing. Each
+-                // request is an attempt of its own, so that a bucket too slow
+-                // to answer is still charged to the upload budget.
+-                let held = self.write_attempt(self.held_blob(&url)).await;
+-                let renewed = match held {
+-                    Ok(HeldBlob::Recent) => Ok(()),
+-                    Ok(HeldBlob::Old) => {
++        match held {
++            HeldBlob::Recent => unreachable!("recent blobs return before preparation"),
++            HeldBlob::Old => {
++                // The blob is already stored, so failing to renew its age (for
++                // example on a write-once bucket or a damaged local copy) is
++                // not the upload failing.
++                let renewed =
++                    retry_async_within(Some(&self.write_stall), "PUT", &url, self.retries, || {
+                         self.write_attempt(self.renew_blob(
+                             &url,
+                             &upload.digest,
+                             &upload.source,
+                             &prepared,
+                         ))
+-                        .await
+-                    }
+-                    // Expired since the create-only write found it, so this is
+-                    // the upload again, and its failure is the upload's.
+-                    Ok(HeldBlob::Gone) => {
+-                        self.create_blob(&url, &prepared).await?;
+-                        Ok(())
+-                    }
+-                    Err(error) => Err(error),
+-                };
++                    })
++                    .await;
+                 if let Err(error) = renewed {
+-                    // A bucket may refuse to have an object written twice.
+                     debug!("the age of a blob in the remote cache was not renewed: {error:#}");
+                 }
+                 Ok(())
+-            })
+-        })
+-        .await
++            }
++            HeldBlob::Gone => {
++                retry_async_within(Some(&self.write_stall), "PUT", &url, self.retries, || {
++                    self.write_attempt(async {
++                        self.create_blob(&url, &prepared).await?;
++                        Ok(())
++                    })
++                })
++                .await
++            }
++        }
++    }
++
++    /// Check whether `url` is already present in the store before writing it.
++    ///
++    /// Returns `Ok(false)` when absent or when the store declines `HEAD` with a
++    /// non-retryable status other than rejected credentials, so the caller
++    /// falls through to a conditional `PUT`.
++    async fn holds(&self, url: &Url) -> Result<bool> {
++        let request = self
++            .signed(reqwest::Method::HEAD, url, &PayloadHash::empty())
++            .await?;
++        let response = self.send(request).await?;
++        let status = response.status();
++        if status.is_success() {
++            return Ok(true);
++        }
++        if status == StatusCode::NOT_FOUND {
++            return Ok(false);
++        }
++        let failure = FailedRequest::read(response, self.upload_idle_timeout).await;
++        if failure.is_retryable() || failure.is_credentials_rejected() {
++            return Err(failure.report("check", url));
++        }
++        Ok(false)
+     }
+ 
+     /// Store a blob create-only, returning whether this request created it.
+@@ -1199,9 +1235,9 @@ impl S3RemoteCache {
+         }
+     }
+ 
+-    /// How long ago a blob the store already holds was written, as far as
+-    /// deciding whether to write it again needs.
+-    async fn held_blob(&self, url: &Url) -> Result<HeldBlob> {
++    /// Check whether a blob is already stored and whether its age warrants a
++    /// lifecycle renewal rewrite before preparing or sending a `PUT`.
++    async fn probe_blob_for_upload(&self, url: &Url) -> Result<HeldBlob> {
+         let request = self
+             .signed(reqwest::Method::HEAD, url, &PayloadHash::empty())
+             .await?;
+@@ -1211,9 +1247,11 @@ impl S3RemoteCache {
+             return Ok(HeldBlob::Gone);
+         }
+         if !status.is_success() {
+-            return Err(FailedRequest::read(response, self.upload_idle_timeout)
+-                .await
+-                .report("check", url));
++            let failure = FailedRequest::read(response, self.upload_idle_timeout).await;
++            if failure.is_retryable() || failure.is_credentials_rejected() {
++                return Err(failure.report("check", url));
++            }
++            return Ok(HeldBlob::Gone);
+         }
+         let date = |name| {
+             response
+diff --git a/crates/mbx-cache-core/src/remote_s3_tests.rs b/crates/mbx-cache-core/src/remote_s3_tests.rs
+index c90a4deb3e1c31ece86a8d84dc0e3b03af49fab8..f4b91706c104a0469ebf55c666c8cf653197747c 100644
+--- a/crates/mbx-cache-core/src/remote_s3_tests.rs
++++ b/crates/mbx-cache-core/src/remote_s3_tests.rs
+@@ -1951,7 +1951,8 @@ async fn a_manifest_refresh_is_not_charged_to_the_upload_budget() {
+ }
+ 
+ /// A blob the store already holds, last written `age` before the store's clock.
+-/// Returns the digest and the refused create-only write and `HEAD` mocks.
++/// Returns the digest and the `PUT If-None-Match: *` (expected never sent) and
++/// `HEAD` mocks.
+ async fn held_blob(
+     server: &mut mockito::ServerGuard,
+     contents: &[u8],
+@@ -1962,9 +1963,7 @@ async fn held_blob(
+     let create = server
+         .mock("PUT", blob_path(&digest).as_str())
+         .match_header("if-none-match", "*")
+-        .with_status(412)
+-        .with_body(s3_error_body("PreconditionFailed"))
+-        .expect(1)
++        .expect(0)
+         .create_async()
+         .await;
+     let head = server
+@@ -2111,29 +2110,31 @@ async fn a_renewal_the_store_cannot_answer_is_charged_to_the_upload_budget() {
+     let mut server = mockito::Server::new_async().await;
+     let contents = b"held by a struggling bucket";
+     let digest = CacheDigest::blake3(contents);
+-    server
+-        .mock("PUT", blob_path(&digest).as_str())
+-        .with_status(412)
+-        .with_body(s3_error_body("PreconditionFailed"))
+-        .create_async()
+-        .await;
+     server
+         .mock("HEAD", blob_path(&digest).as_str())
+         .with_status(503)
+         .create_async()
+         .await;
++    let put = server
++        .mock("PUT", blob_path(&digest).as_str())
++        .expect(0)
++        .create_async()
++        .await;
+     let mut store = test_store(&server);
+     store.set_write_stall_budget(Duration::from_nanos(1));
+ 
+-    store
+-        .put_blob(&BlobUpload {
+-            digest,
+-            source: BlobSource::Bytes(contents.to_vec()),
+-        })
+-        .await
+-        .unwrap();
++    assert!(
++        store
++            .put_blob(&BlobUpload {
++                digest,
++                source: BlobSource::Bytes(contents.to_vec()),
++            })
++            .await
++            .is_err()
++    );
+ 
+     assert!(store.writes_abandoned());
++    put.assert_async().await;
+ }
+ 
+ #[tokio::test]
+@@ -2202,10 +2203,9 @@ async fn a_blob_that_expired_and_cannot_be_stored_again_is_not_published() {
+     let mut server = mockito::Server::new_async().await;
+     let contents = b"gone between two requests";
+     let digest = CacheDigest::blake3(contents);
+-    let found = server
+-        .mock("PUT", blob_path(&digest).as_str())
+-        .with_status(412)
+-        .with_body(s3_error_body("PreconditionFailed"))
++    let head = server
++        .mock("HEAD", blob_path(&digest).as_str())
++        .with_status(404)
+         .expect(1)
+         .create_async()
+         .await;
+@@ -2216,11 +2216,6 @@ async fn a_blob_that_expired_and_cannot_be_stored_again_is_not_published() {
+         .expect(1)
+         .create_async()
+         .await;
+-    server
+-        .mock("HEAD", blob_path(&digest).as_str())
+-        .with_status(404)
+-        .create_async()
+-        .await;
+ 
+     let upload = BlobUpload {
+         digest,
+@@ -2228,7 +2223,7 @@ async fn a_blob_that_expired_and_cannot_be_stored_again_is_not_published() {
+     };
+     assert!(test_store(&server).put_blob(&upload).await.is_err());
+ 
+-    found.assert_async().await;
++    head.assert_async().await;
+     refused.assert_async().await;
+ }
+ 
+@@ -2513,18 +2508,14 @@ async fn zstd_renewal_overwrite_keeps_content_encoding_and_compressed_body() {
+     let create = server
+         .mock("PUT", blob_path(&digest).as_str())
+         .match_header("if-none-match", "*")
+-        .match_header("content-encoding", "zstd")
+-        .match_body(compressed.clone())
+-        .with_status(412)
+-        .with_body(s3_error_body("PreconditionFailed"))
+-        .expect(1)
++        .expect(0)
+         .create_async()
+         .await;
+     let head = server
+         .mock("HEAD", blob_path(&digest).as_str())
+         .with_status(200)
+         .with_header("last-modified", "Mon, 01 Jan 2024 00:00:00 GMT")
+-        .with_header("date", "Tue, 02 Jan 2024 00:00:00 GMT")
++        .with_header("date", "Wed, 03 Jan 2024 00:00:00 GMT")
+         .expect(1)
+         .create_async()
+         .await;
+@@ -2872,3 +2863,100 @@ async fn a_store_that_takes_no_unsigned_requests_says_so() {
+         }
+     }
+ }
++
++#[test]
++fn s3_compression_defaults_to_zstd_level_3() {
++    assert_eq!(S3Compression::default(), S3Compression::Zstd);
++    assert_eq!(DEFAULT_S3_COMPRESSION_LEVEL, 3);
++}
++
++#[tokio::test]
++async fn a_recent_blob_skips_preparation_and_put_after_head() {
++    let mut server = mockito::Server::new_async().await;
++    let contents = b"already stored remotely";
++    let (digest, create, head) = held_blob(&mut server, contents, BLOB_RENEWAL_AGE / 2).await;
++    let missing = tempfile::tempdir().unwrap().path().join("never-opened");
++
++    // Passing a non-existent path proves `PreparedBlob::prepare` does not run
++    // when `HEAD` already shows a recent object in the store.
++    zstd_store(&server, DEFAULT_S3_COMPRESSION_LEVEL)
++        .put_blob(&BlobUpload {
++            digest,
++            source: BlobSource::Path(missing),
++        })
++        .await
++        .unwrap();
++
++    create.assert_async().await;
++    head.assert_async().await;
++}
++
++#[tokio::test]
++async fn an_existing_action_result_skips_put_after_head() {
++    let mut server = mockito::Server::new_async().await;
++    let action = CacheDigest::blake3(b"existing action");
++    let path = format!(
++        "/cache-bucket/acme/v1/action-results/blake3/{}/{}",
++        action.hash, action.size
++    );
++    let head = server
++        .mock("HEAD", path.as_str())
++        .with_status(200)
++        .expect(1)
++        .create_async()
++        .await;
++    let put = server
++        .mock("PUT", path.as_str())
++        .expect(0)
++        .create_async()
++        .await;
++
++    test_store(&server)
++        .put_action_result(&RemoteActionResult {
++            action,
++            metadata: None,
++            output_root: None,
++            version: 1,
++        })
++        .await
++        .unwrap();
++
++    head.assert_async().await;
++    put.assert_async().await;
++}
++
++#[tokio::test]
++async fn a_missing_action_result_is_written_after_head_404() {
++    let mut server = mockito::Server::new_async().await;
++    let action = CacheDigest::blake3(b"new action");
++    let path = format!(
++        "/cache-bucket/acme/v1/action-results/blake3/{}/{}",
++        action.hash, action.size
++    );
++    let head = server
++        .mock("HEAD", path.as_str())
++        .with_status(404)
++        .expect(1)
++        .create_async()
++        .await;
++    let put = server
++        .mock("PUT", path.as_str())
++        .match_header("if-none-match", "*")
++        .with_status(200)
++        .expect(1)
++        .create_async()
++        .await;
++
++    test_store(&server)
++        .put_action_result(&RemoteActionResult {
++            action,
++            metadata: None,
++            output_root: None,
++            version: 1,
++        })
++        .await
++        .unwrap();
++
++    head.assert_async().await;
++    put.assert_async().await;
++}
+diff --git a/crates/mbx-cache-core/src/upload_timer.rs b/crates/mbx-cache-core/src/upload_timer.rs
+index b8bcd62680c30ab564dc53cf99f31e69edc3231a..3a4f1d3c6de04c0d63dce7a893ac0164d22d381f 100644
+--- a/crates/mbx-cache-core/src/upload_timer.rs
++++ b/crates/mbx-cache-core/src/upload_timer.rs
+@@ -144,7 +144,9 @@ pub(crate) mod test_server {
+                 length = Some(value.trim().parse::<usize>().unwrap());
+             }
+         }
+-        let (status, body) = if request.starts_with("GET") {
++        let (status, body) = if request.starts_with("HEAD") {
++            ("404 Not Found", String::new())
++        } else if request.starts_with("GET") {
+             (
+                 "200 OK",
+                 serde_json::json!({
+diff --git a/crates/mbx/src/config.rs b/crates/mbx/src/config.rs
+index 48f26f03cda4a0b014197b66b1850fd7515d1234..f6effdf7cb6d8d959d8c5236cb0cfc4054ec5d09 100644
+--- a/crates/mbx/src/config.rs
++++ b/crates/mbx/src/config.rs
+@@ -785,20 +785,20 @@ struct RawRemote {
+     s3_conditional_writes: String,
+     /// Compression applied to blobs uploaded to an S3 remote cache.
+     ///
+-    /// `none` stores blobs uncompressed. `zstd` compresses uploaded blobs and
+-    /// sets `Content-Encoding: zstd`. Downloads inspect `Content-Encoding`, so
+-    /// uncompressed and zstd-compressed blobs remain readable regardless of
+-    /// this setting.
++    /// `zstd` (default) compresses uploaded blobs and sets
++    /// `Content-Encoding: zstd`. `none` stores blobs uncompressed. Downloads
++    /// inspect `Content-Encoding`, so uncompressed and zstd-compressed blobs
++    /// remain readable regardless of this setting.
+     #[usage(
+         env = "MBX_REMOTE_S3_COMPRESSION",
+-        default = "none",
++        default = "zstd",
+         choices("none", "zstd")
+     )]
+     s3_compression: String,
+     /// Zstd compression level for S3 remote cache blobs (1–22).
+     ///
+     /// Only used when `remote.s3_compression` is `zstd`.
+-    #[usage(env = "MBX_REMOTE_S3_COMPRESSION_LEVEL", default = 1)]
++    #[usage(env = "MBX_REMOTE_S3_COMPRESSION_LEVEL", default = 3)]
+     s3_compression_level: i64,
+ }
+ 
+@@ -3141,7 +3141,7 @@ mod tests {
+             config.remote.s3_conditional_writes,
+             S3ConditionalWrites::Auto
+         );
+-        assert_eq!(config.remote.s3_compression, S3Compression::None);
++        assert_eq!(config.remote.s3_compression, S3Compression::Zstd);
+         assert_eq!(
+             config.remote.s3_compression_level,
+             DEFAULT_S3_COMPRESSION_LEVEL
+diff --git a/crates/mbx/src/remote.rs b/crates/mbx/src/remote.rs
+index 0028397bdc28b87bcc2248b5dfc9db51e4ca6917..be024f545bde5bc12c943ccfa2177be096ec38b9 100644
+--- a/crates/mbx/src/remote.rs
++++ b/crates/mbx/src/remote.rs
+@@ -1281,11 +1281,11 @@ mod tests {
+                 ..RemoteSettings::default()
+             },
+             RemoteSettings {
+-                s3_compression: S3Compression::Zstd,
++                s3_compression: S3Compression::None,
+                 ..RemoteSettings::default()
+             },
+             RemoteSettings {
+-                s3_compression_level: 3,
++                s3_compression_level: 6,
+                 ..RemoteSettings::default()
+             },
+         ] {
+diff --git a/docs/remote-cache.md b/docs/remote-cache.md
+index 8a502e61ccf70a8f5737a0302612075f7bf29003..c8f63fa299bd3007b14093f49e225defca752094 100644
+--- a/docs/remote-cache.md
++++ b/docs/remote-cache.md
+@@ -277,11 +277,13 @@ under `<prefix>/<namespace>/v1/`.
+ 
+ Such a rule counts from an object's last write, and many results share one blob.
+ So when a build publishes a result that names a blob already in the bucket, mbx
+-writes the blob again if it is more than an hour old, which restarts its age.
+-This costs a `HEAD` request for each blob the bucket already holds, and usually
+-no more than one extra write per blob per hour; builds that publish the same old
+-blob at the same moment may each write it. A bucket policy that requires
+-conditional writes refuses the rewrite, and the blob keeps its first age.
++probes it with `HEAD` before compressing or uploading. Recent blobs are skipped
++without a `PUT` (avoiding Class A conditional-write charges on stores such as
++Cloudflare R2), and blobs older than 24 hours are rewritten once to restart
++their age. A bucket policy that requires conditional writes refuses the rewrite,
++and the blob keeps its first age. Blobs uploaded to S3 default to zstd
++compression (level 3, `Content-Encoding: zstd`) and remain readable alongside
++uncompressed blobs.
+ 
+ Restoring a result writes nothing, so a result that builds only ever restore
+ still expires, and the next build compiles it and publishes it again. If a blob
