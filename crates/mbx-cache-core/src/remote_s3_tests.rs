@@ -1951,7 +1951,8 @@ async fn a_manifest_refresh_is_not_charged_to_the_upload_budget() {
 }
 
 /// A blob the store already holds, last written `age` before the store's clock.
-/// Returns the digest and the refused create-only write and `HEAD` mocks.
+/// Returns the digest and the `PUT If-None-Match: *` (expected never sent) and
+/// `HEAD` mocks.
 async fn held_blob(
     server: &mut mockito::ServerGuard,
     contents: &[u8],
@@ -1962,9 +1963,7 @@ async fn held_blob(
     let create = server
         .mock("PUT", blob_path(&digest).as_str())
         .match_header("if-none-match", "*")
-        .with_status(412)
-        .with_body(s3_error_body("PreconditionFailed"))
-        .expect(1)
+        .expect(0)
         .create_async()
         .await;
     let head = server
@@ -2112,28 +2111,30 @@ async fn a_renewal_the_store_cannot_answer_is_charged_to_the_upload_budget() {
     let contents = b"held by a struggling bucket";
     let digest = CacheDigest::blake3(contents);
     server
-        .mock("PUT", blob_path(&digest).as_str())
-        .with_status(412)
-        .with_body(s3_error_body("PreconditionFailed"))
-        .create_async()
-        .await;
-    server
         .mock("HEAD", blob_path(&digest).as_str())
         .with_status(503)
+        .create_async()
+        .await;
+    let put = server
+        .mock("PUT", blob_path(&digest).as_str())
+        .expect(0)
         .create_async()
         .await;
     let mut store = test_store(&server);
     store.set_write_stall_budget(Duration::from_nanos(1));
 
-    store
-        .put_blob(&BlobUpload {
-            digest,
-            source: BlobSource::Bytes(contents.to_vec()),
-        })
-        .await
-        .unwrap();
+    assert!(
+        store
+            .put_blob(&BlobUpload {
+                digest,
+                source: BlobSource::Bytes(contents.to_vec()),
+            })
+            .await
+            .is_err()
+    );
 
     assert!(store.writes_abandoned());
+    put.assert_async().await;
 }
 
 #[tokio::test]
@@ -2202,10 +2203,9 @@ async fn a_blob_that_expired_and_cannot_be_stored_again_is_not_published() {
     let mut server = mockito::Server::new_async().await;
     let contents = b"gone between two requests";
     let digest = CacheDigest::blake3(contents);
-    let found = server
-        .mock("PUT", blob_path(&digest).as_str())
-        .with_status(412)
-        .with_body(s3_error_body("PreconditionFailed"))
+    let head = server
+        .mock("HEAD", blob_path(&digest).as_str())
+        .with_status(404)
         .expect(1)
         .create_async()
         .await;
@@ -2216,11 +2216,6 @@ async fn a_blob_that_expired_and_cannot_be_stored_again_is_not_published() {
         .expect(1)
         .create_async()
         .await;
-    server
-        .mock("HEAD", blob_path(&digest).as_str())
-        .with_status(404)
-        .create_async()
-        .await;
 
     let upload = BlobUpload {
         digest,
@@ -2228,7 +2223,7 @@ async fn a_blob_that_expired_and_cannot_be_stored_again_is_not_published() {
     };
     assert!(test_store(&server).put_blob(&upload).await.is_err());
 
-    found.assert_async().await;
+    head.assert_async().await;
     refused.assert_async().await;
 }
 
@@ -2513,18 +2508,14 @@ async fn zstd_renewal_overwrite_keeps_content_encoding_and_compressed_body() {
     let create = server
         .mock("PUT", blob_path(&digest).as_str())
         .match_header("if-none-match", "*")
-        .match_header("content-encoding", "zstd")
-        .match_body(compressed.clone())
-        .with_status(412)
-        .with_body(s3_error_body("PreconditionFailed"))
-        .expect(1)
+        .expect(0)
         .create_async()
         .await;
     let head = server
         .mock("HEAD", blob_path(&digest).as_str())
         .with_status(200)
         .with_header("last-modified", "Mon, 01 Jan 2024 00:00:00 GMT")
-        .with_header("date", "Tue, 02 Jan 2024 00:00:00 GMT")
+        .with_header("date", "Wed, 03 Jan 2024 00:00:00 GMT")
         .expect(1)
         .create_async()
         .await;
@@ -2871,4 +2862,101 @@ async fn a_store_that_takes_no_unsigned_requests_says_so() {
             assert!(error.contains(code), "{error}");
         }
     }
+}
+
+#[test]
+fn s3_compression_defaults_to_zstd_level_3() {
+    assert_eq!(S3Compression::default(), S3Compression::Zstd);
+    assert_eq!(DEFAULT_S3_COMPRESSION_LEVEL, 3);
+}
+
+#[tokio::test]
+async fn a_recent_blob_skips_preparation_and_put_after_head() {
+    let mut server = mockito::Server::new_async().await;
+    let contents = b"already stored remotely";
+    let (digest, create, head) = held_blob(&mut server, contents, BLOB_RENEWAL_AGE / 2).await;
+    let missing = tempfile::tempdir().unwrap().path().join("never-opened");
+
+    // Passing a non-existent path proves `PreparedBlob::prepare` does not run
+    // when `HEAD` already shows a recent object in the store.
+    zstd_store(&server, DEFAULT_S3_COMPRESSION_LEVEL)
+        .put_blob(&BlobUpload {
+            digest,
+            source: BlobSource::Path(missing),
+        })
+        .await
+        .unwrap();
+
+    create.assert_async().await;
+    head.assert_async().await;
+}
+
+#[tokio::test]
+async fn an_existing_action_result_skips_put_after_head() {
+    let mut server = mockito::Server::new_async().await;
+    let action = CacheDigest::blake3(b"existing action");
+    let path = format!(
+        "/cache-bucket/acme/v1/action-results/blake3/{}/{}",
+        action.hash, action.size
+    );
+    let head = server
+        .mock("HEAD", path.as_str())
+        .with_status(200)
+        .expect(1)
+        .create_async()
+        .await;
+    let put = server
+        .mock("PUT", path.as_str())
+        .expect(0)
+        .create_async()
+        .await;
+
+    test_store(&server)
+        .put_action_result(&RemoteActionResult {
+            action,
+            metadata: None,
+            output_root: None,
+            version: 1,
+        })
+        .await
+        .unwrap();
+
+    head.assert_async().await;
+    put.assert_async().await;
+}
+
+#[tokio::test]
+async fn a_missing_action_result_is_written_after_head_404() {
+    let mut server = mockito::Server::new_async().await;
+    let action = CacheDigest::blake3(b"new action");
+    let path = format!(
+        "/cache-bucket/acme/v1/action-results/blake3/{}/{}",
+        action.hash, action.size
+    );
+    let head = server
+        .mock("HEAD", path.as_str())
+        .with_status(404)
+        .expect(1)
+        .create_async()
+        .await;
+    let put = server
+        .mock("PUT", path.as_str())
+        .match_header("if-none-match", "*")
+        .with_status(200)
+        .expect(1)
+        .create_async()
+        .await;
+
+    test_store(&server)
+        .put_action_result(&RemoteActionResult {
+            action,
+            metadata: None,
+            output_root: None,
+            version: 1,
+        })
+        .await
+        .unwrap();
+
+    head.assert_async().await;
+    put.assert_async().await;
 }

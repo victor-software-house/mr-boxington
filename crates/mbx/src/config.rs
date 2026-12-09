@@ -785,20 +785,20 @@ struct RawRemote {
     s3_conditional_writes: String,
     /// Compression applied to blobs uploaded to an S3 remote cache.
     ///
-    /// `none` stores blobs uncompressed. `zstd` compresses uploaded blobs and
-    /// sets `Content-Encoding: zstd`. Downloads inspect `Content-Encoding`, so
-    /// uncompressed and zstd-compressed blobs remain readable regardless of
-    /// this setting.
+    /// `zstd` (default) compresses uploaded blobs and sets
+    /// `Content-Encoding: zstd`. `none` stores blobs uncompressed. Downloads
+    /// inspect `Content-Encoding`, so uncompressed and zstd-compressed blobs
+    /// remain readable regardless of this setting.
     #[usage(
         env = "MBX_REMOTE_S3_COMPRESSION",
-        default = "none",
+        default = "zstd",
         choices("none", "zstd")
     )]
     s3_compression: String,
     /// Zstd compression level for S3 remote cache blobs (1–22).
     ///
     /// Only used when `remote.s3_compression` is `zstd`.
-    #[usage(env = "MBX_REMOTE_S3_COMPRESSION_LEVEL", default = 1)]
+    #[usage(env = "MBX_REMOTE_S3_COMPRESSION_LEVEL", default = 3)]
     s3_compression_level: i64,
 }
 
@@ -3141,7 +3141,7 @@ mod tests {
             config.remote.s3_conditional_writes,
             S3ConditionalWrites::Auto
         );
-        assert_eq!(config.remote.s3_compression, S3Compression::None);
+        assert_eq!(config.remote.s3_compression, S3Compression::Zstd);
         assert_eq!(
             config.remote.s3_compression_level,
             DEFAULT_S3_COMPRESSION_LEVEL

@@ -1281,11 +1281,11 @@ mod tests {
                 ..RemoteSettings::default()
             },
             RemoteSettings {
-                s3_compression: S3Compression::Zstd,
+                s3_compression: S3Compression::None,
                 ..RemoteSettings::default()
             },
             RemoteSettings {
-                s3_compression_level: 3,
+                s3_compression_level: 6,
                 ..RemoteSettings::default()
             },
         ] {

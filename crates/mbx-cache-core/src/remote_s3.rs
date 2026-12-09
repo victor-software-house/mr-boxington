@@ -67,16 +67,13 @@ const RENEWAL_RETRY: Duration = Duration::from_secs(30);
 /// rewrites it.
 ///
 /// An age-based lifecycle rule expires an object a fixed time after its last
-/// write. A create-only write that finds the blob there does not move that
-/// time, so without a rewrite a blob shared by many builds would expire under
-/// results published long after it. Rewriting only old blobs bounds what a new
-/// result can outlive its blobs by, at about one extra write per shared blob per
-/// hour; builds that find the same old blob at once each write it. Lifecycle
-/// rules count in days.
-const BLOB_RENEWAL_AGE: Duration = Duration::from_secs(60 * 60);
+/// write. Checking recency with `HEAD` before writing avoids rewriting shared
+/// blobs on every build while keeping their age bounded well inside typical
+/// multi-day lifecycle rules.
+const BLOB_RENEWAL_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Default zstd compression level for S3 blobs.
-pub const DEFAULT_S3_COMPRESSION_LEVEL: i32 = 1;
+pub const DEFAULT_S3_COMPRESSION_LEVEL: i32 = 3;
 /// Minimum zstd compression level accepted for S3 blobs.
 pub const MIN_S3_COMPRESSION_LEVEL: i32 = 1;
 /// Maximum zstd compression level accepted for S3 blobs.
@@ -87,9 +84,9 @@ pub const MAX_S3_COMPRESSION_LEVEL: i32 = 22;
 #[strum(serialize_all = "kebab-case")]
 pub enum S3Compression {
     /// Store blobs uncompressed.
-    #[default]
     None,
     /// Compress uploaded blobs with zstd and record `Content-Encoding: zstd`.
+    #[default]
     Zstd,
 }
 
@@ -895,12 +892,20 @@ impl S3RemoteCache {
     }
 
     pub(crate) async fn put_action_result(&self, result: &RemoteActionResult) -> Result<()> {
+        if self.credentials.is_anonymous() {
+            bail!("a remote object store read without credentials is read-only");
+        }
         let url = self.object_url(ObjectKind::ActionResult, &result.action)?;
         let body = serde_json::to_vec(result)?;
         retry_async_within(Some(&self.write_stall), "PUT", &url, self.retries, || {
-            // Storing the same record twice is not an error: the key is its
-            // content address, so an existing object already holds these bytes.
-            self.write_attempt(async { self.put_create(&url, &body).await.map(drop) })
+            // Check presence with HEAD first so existing content-addressed
+            // results skip a Class A conditional PUT on stores like R2.
+            self.write_attempt(async {
+                if self.holds(&url).await? {
+                    return Ok(());
+                }
+                self.put_create(&url, &body).await.map(drop)
+            })
         })
         .await
     }
@@ -1128,8 +1133,21 @@ impl S3RemoteCache {
 
     pub(crate) async fn put_blob(&self, upload: &BlobUpload) -> Result<()> {
         upload.digest.validate()?;
+        if self.credentials.is_anonymous() {
+            bail!("a remote object store read without credentials is read-only");
+        }
         let url = self.object_url(ObjectKind::Blob, &upload.digest)?;
         self.write_stall.check()?;
+        // Probe with HEAD before compressing or sending a conditional PUT so
+        // an already-cached recent blob costs zero Class A writes and zero
+        // compression CPU or staging I/O.
+        let held = retry_async_within(Some(&self.write_stall), "HEAD", &url, self.retries, || {
+            self.write_attempt(self.probe_blob_for_upload(&url))
+        })
+        .await?;
+        if matches!(held, HeldBlob::Recent) {
+            return Ok(());
+        }
         let prepared = PreparedBlob::prepare(
             &upload.source,
             &upload.digest,
@@ -1137,43 +1155,61 @@ impl S3RemoteCache {
             self.compression_level,
         )
         .await?;
-        retry_async_within(Some(&self.write_stall), "PUT", &url, self.retries, || {
-            self.write_attempt(async {
-                if self.create_blob(&url, &prepared).await? {
-                    return Ok(());
-                }
-                // The blob is stored, which is what this upload is for, so
-                // failing to keep it young is not the upload failing. Each
-                // request is an attempt of its own, so that a bucket too slow
-                // to answer is still charged to the upload budget.
-                let held = self.write_attempt(self.held_blob(&url)).await;
-                let renewed = match held {
-                    Ok(HeldBlob::Recent) => Ok(()),
-                    Ok(HeldBlob::Old) => {
+        match held {
+            HeldBlob::Recent => unreachable!("recent blobs return before preparation"),
+            HeldBlob::Old => {
+                // The blob is already stored, so failing to renew its age (for
+                // example on a write-once bucket or a damaged local copy) is
+                // not the upload failing.
+                let renewed =
+                    retry_async_within(Some(&self.write_stall), "PUT", &url, self.retries, || {
                         self.write_attempt(self.renew_blob(
                             &url,
                             &upload.digest,
                             &upload.source,
                             &prepared,
                         ))
-                        .await
-                    }
-                    // Expired since the create-only write found it, so this is
-                    // the upload again, and its failure is the upload's.
-                    Ok(HeldBlob::Gone) => {
-                        self.create_blob(&url, &prepared).await?;
-                        Ok(())
-                    }
-                    Err(error) => Err(error),
-                };
+                    })
+                    .await;
                 if let Err(error) = renewed {
-                    // A bucket may refuse to have an object written twice.
                     debug!("the age of a blob in the remote cache was not renewed: {error:#}");
                 }
                 Ok(())
-            })
-        })
-        .await
+            }
+            HeldBlob::Gone => {
+                retry_async_within(Some(&self.write_stall), "PUT", &url, self.retries, || {
+                    self.write_attempt(async {
+                        self.create_blob(&url, &prepared).await?;
+                        Ok(())
+                    })
+                })
+                .await
+            }
+        }
+    }
+
+    /// Check whether `url` is already present in the store before writing it.
+    ///
+    /// Returns `Ok(false)` when absent or when the store declines `HEAD` with a
+    /// non-retryable status other than rejected credentials, so the caller
+    /// falls through to a conditional `PUT`.
+    async fn holds(&self, url: &Url) -> Result<bool> {
+        let request = self
+            .signed(reqwest::Method::HEAD, url, &PayloadHash::empty())
+            .await?;
+        let response = self.send(request).await?;
+        let status = response.status();
+        if status.is_success() {
+            return Ok(true);
+        }
+        if status == StatusCode::NOT_FOUND {
+            return Ok(false);
+        }
+        let failure = FailedRequest::read(response, self.upload_idle_timeout).await;
+        if failure.is_retryable() || failure.is_credentials_rejected() {
+            return Err(failure.report("check", url));
+        }
+        Ok(false)
     }
 
     /// Store a blob create-only, returning whether this request created it.
@@ -1199,9 +1235,9 @@ impl S3RemoteCache {
         }
     }
 
-    /// How long ago a blob the store already holds was written, as far as
-    /// deciding whether to write it again needs.
-    async fn held_blob(&self, url: &Url) -> Result<HeldBlob> {
+    /// Check whether a blob is already stored and whether its age warrants a
+    /// lifecycle renewal rewrite before preparing or sending a `PUT`.
+    async fn probe_blob_for_upload(&self, url: &Url) -> Result<HeldBlob> {
         let request = self
             .signed(reqwest::Method::HEAD, url, &PayloadHash::empty())
             .await?;
@@ -1211,9 +1247,11 @@ impl S3RemoteCache {
             return Ok(HeldBlob::Gone);
         }
         if !status.is_success() {
-            return Err(FailedRequest::read(response, self.upload_idle_timeout)
-                .await
-                .report("check", url));
+            let failure = FailedRequest::read(response, self.upload_idle_timeout).await;
+            if failure.is_retryable() || failure.is_credentials_rejected() {
+                return Err(failure.report("check", url));
+            }
+            return Ok(HeldBlob::Gone);
         }
         let date = |name| {
             response

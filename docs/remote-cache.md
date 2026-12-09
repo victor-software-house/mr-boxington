@@ -277,11 +277,13 @@ under `<prefix>/<namespace>/v1/`.
 
 Such a rule counts from an object's last write, and many results share one blob.
 So when a build publishes a result that names a blob already in the bucket, mbx
-writes the blob again if it is more than an hour old, which restarts its age.
-This costs a `HEAD` request for each blob the bucket already holds, and usually
-no more than one extra write per blob per hour; builds that publish the same old
-blob at the same moment may each write it. A bucket policy that requires
-conditional writes refuses the rewrite, and the blob keeps its first age.
+probes it with `HEAD` before compressing or uploading. Recent blobs are skipped
+without a `PUT` (avoiding Class A conditional-write charges on stores such as
+Cloudflare R2), and blobs older than 24 hours are rewritten once to restart
+their age. A bucket policy that requires conditional writes refuses the rewrite,
+and the blob keeps its first age. Blobs uploaded to S3 default to zstd
+compression (level 3, `Content-Encoding: zstd`) and remain readable alongside
+uncompressed blobs.
 
 Restoring a result writes nothing, so a result that builds only ever restore
 still expires, and the next build compiles it and publishes it again. If a blob
