@@ -2,6 +2,12 @@ min_version = "2026.9.7"
 
 [env]
 _.path = ["test/bats/bin"]
+FORKCTL_MANIFEST = "patches/fork.yaml"
+
+[task_config]
+includes = [
+  "git::https://github.com/victor-software-house/forkctl.git//tasks/fork?ref=v0.1.5",
+]
 
 # The previous bootstrap binary may still be running, for example the
 # `gc --automatic` it starts after a build, and Linux refuses to write over it
