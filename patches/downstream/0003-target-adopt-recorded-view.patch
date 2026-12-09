@@ -1,0 +1,261 @@
+target-adopt-recorded-view
+
+From: Victor Araújo <victor@victor-software-house.com>
+
+Downstream-Reason: Allow adopting an existing target directory when the managed view is already recorded for the same workspace, avoiding repeated ENOTEMPTY warnings by linking empty target directories directly to the warm view and atomically retiring stale recorded views before moving non-empty outputs.
+Upstream-Status: not-submitted
+Drop-When: Upstream mbx handles adopting an existing target directory when a recorded managed view already exists for the same workspace without emitting ENOTEMPTY warnings.
+---
+ crates/mbx/src/target.rs       |  135 +++++++++++++++++++++++++++++++++++++++-
+ crates/mbx/src/target_tests.rs |   70 +++++++++++++++++++++
+ 2 files changed, 202 insertions(+), 3 deletions(-)
+
+diff --git a/crates/mbx/src/target.rs b/crates/mbx/src/target.rs
+index b789dc2eafb7017165852b2e9747a725f84021f4..da722cc790897a6a0cadaa7611fcfb6683bb905f 100644
+--- a/crates/mbx/src/target.rs
++++ b/crates/mbx/src/target.rs
+@@ -954,17 +954,51 @@ fn adopt_existing_with(
+     // trace to its checkout.
+     let record_path = view_record_path(&config.target.root, workspace_root);
+     let previous_record = read_record_state(&record_path)?;
++    let owns_existing_view = previous_record
++        .as_deref()
++        .and_then(|bytes| serde_json::from_slice::<ViewRecord>(bytes).ok())
++        .is_some_and(|record| {
++            record.version == VIEW_RECORD_VERSION && record.workspace_root == workspace_root
++        });
++    let managed_is_real_dir =
++        std::fs::symlink_metadata(&managed).is_ok_and(|metadata| is_real_dir(&managed, &metadata));
+     record_view(&config.target.root, workspace_root)?;
+     // Held no further: an open handle inside the directory makes Windows
+     // refuse to rename it.
+     drop(build_locks);
+-    if let Err(error) = move_into_view(target_dir, &managed) {
+-        if let Err(restore_error) = restore_record_state(&record_path, previous_record) {
+-            log::warn!("the target record was not rolled back: {restore_error}");
++
++    let plan = plan_adoption(owns_existing_view, managed_is_real_dir, target_dir);
++    let retired = match plan {
++        AdoptionPlan::ReuseWarmView => {
++            return adopt_empty_into_warm_view(
++                target_dir,
++                &record_path,
++                previous_record,
++                place_target,
++            );
+         }
++        AdoptionPlan::ReplaceRecordedView => match retire_recorded_view(&managed) {
++            Ok(aside) => aside,
++            Err(error) => {
++                rollback_record(&record_path, previous_record);
++                return Err(error).wrap_err_with(|| {
++                    format!(
++                        "could not retire the previous managed target directory {}",
++                        managed.display()
++                    )
++                });
++            }
++        },
++        AdoptionPlan::MoveIntoFreshSlot => None,
++    };
++
++    if let Err(error) = move_into_view(target_dir, &managed) {
++        restore_retired_view(retired.as_deref(), &managed);
++        rollback_record(&record_path, previous_record);
+         return Err(error);
+     }
+     if let Some(placed) = place_target() {
++        cleanup_retired_view(retired.as_deref());
+         return Ok(AdoptionOutcome {
+             managed: Some(placed),
+             adopted_bytes,
+@@ -983,6 +1017,7 @@ fn adopt_existing_with(
+         }
+         std::fs::rename(&managed, target_dir)
+             .wrap_err_with(|| format!("could not restore {}", target_dir.display()))?;
++        restore_retired_view(retired.as_deref(), &managed);
+         restore_record_state(&record_path, previous_record)
+     })();
+     match restore {
+@@ -991,6 +1026,100 @@ fn adopt_existing_with(
+     }
+ }
+ 
++/// How [`adopt_existing_with`] reconciles a local `target/` directory with
++/// any existing managed view for the same workspace.
++enum AdoptionPlan {
++    /// Local `target/` is empty beside a recorded managed view; remove it and
++    /// link directly to the warm view without discarding cached outputs.
++    ReuseWarmView,
++    /// Local `target/` has outputs beside a recorded managed view; atomically
++    /// retire the stale view aside before moving fresh outputs into its slot.
++    ReplaceRecordedView,
++    /// No recorded managed view occupies the slot; move directly so unrecorded
++    /// directories remain protected by [`move_into_view`].
++    MoveIntoFreshSlot,
++}
++
++fn plan_adoption(
++    owns_existing_view: bool,
++    managed_is_real_dir: bool,
++    target_dir: &Path,
++) -> AdoptionPlan {
++    match (
++        owns_existing_view && managed_is_real_dir,
++        is_empty_dir(target_dir),
++    ) {
++        (true, true) => AdoptionPlan::ReuseWarmView,
++        (true, false) => AdoptionPlan::ReplaceRecordedView,
++        (false, _) => AdoptionPlan::MoveIntoFreshSlot,
++    }
++}
++
++fn adopt_empty_into_warm_view(
++    target_dir: &Path,
++    record_path: &Path,
++    previous_record: Option<Vec<u8>>,
++    place_target: impl FnOnce() -> Option<PathBuf>,
++) -> Result<AdoptionOutcome> {
++    if let Err(error) = std::fs::remove_dir(target_dir) {
++        rollback_record(record_path, previous_record);
++        return Err(error).wrap_err_with(|| {
++            format!(
++                "could not remove empty target directory {}",
++                target_dir.display()
++            )
++        });
++    }
++    if let Some(placed) = place_target() {
++        return Ok(AdoptionOutcome {
++            managed: Some(placed),
++            adopted_bytes: 0,
++        });
++    }
++    std::fs::create_dir(target_dir)
++        .wrap_err_with(|| format!("could not restore {}", target_dir.display()))?;
++    restore_record_state(record_path, previous_record)?;
++    Ok(AdoptionOutcome::default())
++}
++
++fn retire_recorded_view(managed: &Path) -> std::io::Result<Option<PathBuf>> {
++    match retire_view(managed) {
++        Ok(aside) => Ok(Some(aside)),
++        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
++        Err(error) => Err(error),
++    }
++}
++
++fn rollback_record(record_path: &Path, previous_record: Option<Vec<u8>>) {
++    if let Err(restore_error) = restore_record_state(record_path, previous_record) {
++        log::warn!("the target record was not rolled back: {restore_error}");
++    }
++}
++
++fn restore_retired_view(retired: Option<&Path>, managed: &Path) {
++    let Some(aside) = retired else {
++        return;
++    };
++    if let Err(restore_error) = std::fs::rename(aside, managed) {
++        log::warn!(
++            "the previous managed target directory was not restored from {}: {restore_error}",
++            aside.display()
++        );
++    }
++}
++
++fn cleanup_retired_view(retired: Option<&Path>) {
++    let Some(aside) = retired else {
++        return;
++    };
++    if let Err(error) = std::fs::remove_dir_all(aside) {
++        log::debug!(
++            "could not remove retired managed target directory {}: {error}",
++            aside.display()
++        );
++    }
++}
++
+ /// Rename a target directory into its view.
+ ///
+ /// A POSIX rename replaces an empty directory in one step. Windows refuses
+diff --git a/crates/mbx/src/target_tests.rs b/crates/mbx/src/target_tests.rs
+index 0e139e0f8cdde85d4c411467426fb1180645e38b..9751e6de32f4a62b6d091101c11002809bff73d4 100644
+--- a/crates/mbx/src/target_tests.rs
++++ b/crates/mbx/src/target_tests.rs
+@@ -1007,6 +1007,76 @@ fn an_occupied_view_leaves_the_outputs_where_they_are() {
+     assert!(!view_record_path(&config.target.root, &workspace).exists());
+ }
+ 
++#[test]
++fn adopting_an_empty_target_links_to_the_existing_recorded_view() {
++    let directory = tempfile::tempdir().unwrap();
++    let config = test_config(directory.path(), true);
++    let workspace = checkout(directory.path(), "project");
++    let target = workspace.join("target");
++    let managed = view_dir(&config.target.root, &workspace);
++    std::fs::create_dir_all(&managed).unwrap();
++    std::fs::write(managed.join("artifact"), b"warm cache").unwrap();
++    record_view(&config.target.root, &workspace).unwrap();
++    std::fs::create_dir_all(&target).unwrap();
++
++    let outcome = adopt_existing(&config, &workspace, &target, false).unwrap();
++
++    assert_eq!(outcome.managed.as_deref(), Some(managed.as_path()));
++    assert_eq!(outcome.adopted_bytes, 0);
++    assert_eq!(std::fs::read_link(&target).unwrap(), managed);
++    assert_eq!(
++        std::fs::read(target.join("artifact")).unwrap(),
++        b"warm cache"
++    );
++}
++
++#[test]
++fn adopting_a_non_empty_target_replaces_the_stale_recorded_view() {
++    let directory = tempfile::tempdir().unwrap();
++    let config = test_config(directory.path(), true);
++    let workspace = checkout(directory.path(), "project");
++    let target = workspace.join("target");
++    let managed = view_dir(&config.target.root, &workspace);
++    std::fs::create_dir_all(&managed).unwrap();
++    std::fs::write(managed.join("stale"), b"previous outputs").unwrap();
++    record_view(&config.target.root, &workspace).unwrap();
++    std::fs::create_dir_all(&target).unwrap();
++    std::fs::write(target.join("fresh"), b"new outputs").unwrap();
++
++    let outcome = adopt_existing(&config, &workspace, &target, false).unwrap();
++
++    assert_eq!(outcome.managed.as_deref(), Some(managed.as_path()));
++    assert_eq!(outcome.adopted_bytes, 11);
++    assert_eq!(std::fs::read_link(&target).unwrap(), managed);
++    assert_eq!(std::fs::read(target.join("fresh")).unwrap(), b"new outputs");
++    assert!(!managed.join("stale").exists());
++}
++
++#[test]
++fn declined_adoption_over_recorded_view_restores_both_directories() {
++    let directory = tempfile::tempdir().unwrap();
++    let config = test_config(directory.path(), true);
++    let workspace = checkout(directory.path(), "project");
++    let target = workspace.join("target");
++    let managed = view_dir(&config.target.root, &workspace);
++    std::fs::create_dir_all(&managed).unwrap();
++    std::fs::write(managed.join("stale"), b"previous outputs").unwrap();
++    record_view(&config.target.root, &workspace).unwrap();
++    std::fs::create_dir_all(&target).unwrap();
++    std::fs::write(target.join("fresh"), b"new outputs").unwrap();
++
++    let outcome = adopt_existing_with(&config, &workspace, &target, false, || None).unwrap();
++
++    assert_eq!(outcome, AdoptionOutcome::default());
++    assert!(std::fs::symlink_metadata(&target).unwrap().is_dir());
++    assert_eq!(std::fs::read(target.join("fresh")).unwrap(), b"new outputs");
++    assert_eq!(
++        std::fs::read(managed.join("stale")).unwrap(),
++        b"previous outputs"
++    );
++    assert!(view_record_path(&config.target.root, &workspace).exists());
++}
++
+ #[cfg(unix)]
+ #[test]
+ fn adopting_an_existing_target_never_follows_a_replacement_link() {

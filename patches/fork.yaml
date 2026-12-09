@@ -1,0 +1,138 @@
+%YAML 1.2
+---
+schema: 2
+downstream:
+  remote: origin
+  branch: downstream
+  recovery_tag_prefix: forkctl/recovery
+  publish: append
+upstream:
+  remote: upstream
+  url: https://github.com/jdx/mr-boxington.git
+  fetch_ref: refs/heads/main
+base:
+  target:
+    type: tag
+    selector: refs/tags/v2.6.1
+    commit: 0202e7ae1c801d3ad3ec9839fbaf9b3b62dc6dbd
+    tag_object: 648990ac6eb935b15bbfbd17979afafd0832a553
+  canonical: 0202e7ae1c801d3ad3ec9839fbaf9b3b62dc6dbd
+  stack: 0202e7ae1c801d3ad3ec9839fbaf9b3b62dc6dbd
+documents:
+  ledger: PATCHES.md
+  exports: patches/downstream
+bookkeeping_patch: fork-tooling
+patches:
+  - name: s3-compact-transfers
+    layer: source
+    purpose: >-
+      Default S3 remote cache uploads to zstd compression (level 3, Content-Encoding:
+      zstd) on canonical layout v1, probe existing blobs and action results with HEAD
+      before compressing or sending conditional PUTs to avoid Cloudflare R2 Class A
+      412 charges, and raise blob lifecycle renewal age to 24 hours.
+    upstream_status: not-submitted
+    drop_when: >-
+      Upstream mbx defaults S3 uploads to zstd and probes with HEAD before create-only
+      PUTs.
+    scope:
+      - crates/mbx-cache-core/src/remote_s3.rs
+      - crates/mbx-cache-core/src/remote_s3_tests.rs
+      - crates/mbx-cache-core/src/upload_timer.rs
+      - crates/mbx/src/config.rs
+      - crates/mbx/src/remote.rs
+      - docs/remote-cache.md
+  - name: rustdoc-finalize-edition
+    layer: source
+    purpose: >-
+      Forward --edition on rustdoc --merge=finalize (defaulting to 2015 when absent)
+      so nightly rustdoc does not warn once per documented crate.
+    upstream_status: not-submitted
+    drop_when: Upstream mbx forwards --edition on rustdoc --merge=finalize.
+    scope:
+      - crates/mbx/src/rustdoc.rs
+  - name: target-adopt-recorded-view
+    layer: source
+    purpose: >-
+      Allow adopting an existing target directory when the managed view is already
+      recorded for the same workspace, avoiding repeated ENOTEMPTY warnings by linking
+      empty target directories directly to the warm view and atomically retiring stale
+      recorded views before moving non-empty outputs.
+    upstream_status: not-submitted
+    drop_when: >-
+      Upstream mbx handles adopting an existing target directory when a recorded
+      managed view already exists for the same workspace without emitting ENOTEMPTY
+      warnings.
+    scope:
+      - crates/mbx/src/target.rs
+      - crates/mbx/src/target_tests.rs
+  - name: fork-tooling
+    layer: tooling
+    purpose: >-
+      Own fork policy, generated evidence, integration configuration, CI, and the
+      GitHub Release of mbx through verctl under a -vsh prerelease version.
+    upstream_status: "inappropriate: downstream-only fork maintenance"
+    drop_when: The downstream fork is retired.
+    scope:
+      - patches/fork.yaml
+      - PATCHES.md
+      - patches/downstream/**
+      - mise.toml
+      - .config/ver.yaml
+      - .changeset/**
+      - FORK-CHANGELOG.md
+      - .github/workflows/fork-*.yml
+      - mise.*.toml
+      - mise*.lock
+      - crates/mbx/Cargo.toml
+      - Cargo.lock
+      - tasks.yaml
+      - .config/packslip.toml
+      - .config/macos/**
+disabled_patches: []
+history:
+  - event: patch_removed
+    record:
+      patch:
+        name: vsh-release
+        layer: tooling
+        purpose: >-
+          Build the downstream mbx for Linux runners and publish it as an immutable
+          release under a -vsh.N version, in the asset layout mr-boxington-action installs.
+        upstream_status: "inappropriate: downstream-only release"
+        drop_when: The downstream mbx fork is retired.
+        scope:
+          - .github/workflows/vsh-release.yml
+          - crates/mbx/Cargo.toml
+          - Cargo.lock
+      commit: 9cfe787d44cc96b692b46ce372affb222cf7cce2
+      position: 1
+      reason: >-
+        The verctl release flow in fork-tooling replaces the hand-written release
+        workflow and version edit
+      recovery:
+        tag: forkctl/recovery/1796855222329447000-1dd1ac9065c8
+        tag_object: 682815c66f3b3e73861ba854a91f048c65dd6874
+        old_base: 97d83bf6bee6ea1b9d8d594c4c5c1acbe013ce27
+        old_tip: 1dd1ac9065c8bcba038c3b7b695450aa9052e716
+  - event: rebase
+    target:
+      type: tag
+      selector: refs/tags/v2.6.1
+      commit: 0202e7ae1c801d3ad3ec9839fbaf9b3b62dc6dbd
+      tag_object: 648990ac6eb935b15bbfbd17979afafd0832a553
+    recovery:
+      tag: forkctl/recovery/1798518975774868000-88340eeca985
+      tag_object: ffc8de17fb25ff0278e831c9feea5318a32d26c6
+      old_base: 94ebb2cf018460b98df66f6abf116681fa3793a4
+      old_tip: 88340eeca985c06c48bb1360e0b4e387a04f769a
+    dropped: []
+    path_changes:
+      - patch: s3-compact-transfers
+        commit: 182b9f1e8fbdb64046ab6fc9053c890363c6fd6d
+        lost_paths:
+          - crates/mbx-cache-core/Cargo.toml
+          - crates/mbx-cache-core/src/agent_tests.rs
+          - crates/mbx/tests/doctor.rs
+contracts:
+  allow_base: []
+  required_text: []
