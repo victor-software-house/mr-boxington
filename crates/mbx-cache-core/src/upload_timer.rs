@@ -144,7 +144,9 @@ pub(crate) mod test_server {
                 length = Some(value.trim().parse::<usize>().unwrap());
             }
         }
-        let (status, body) = if request.starts_with("GET") {
+        let (status, body) = if request.starts_with("HEAD") {
+            ("404 Not Found", String::new())
+        } else if request.starts_with("GET") {
             (
                 "200 OK",
                 serde_json::json!({

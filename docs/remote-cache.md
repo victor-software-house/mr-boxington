@@ -181,7 +181,16 @@ A bucket also does not coordinate in-flight compilations, answer batched
 lookups, stream blob packs, or negotiate compression. mbx asks for none of
 them against S3 and falls back to per-object requests, the same requests it
 makes against a server without the extensions. Expect more requests for the
-same build, and no compression on the wire.
+same build.
+
+mbx stores each blob in a bucket as one zstd frame, under key layout `v2`,
+and decompresses it as it downloads. Compiler output shrinks to about a
+quarter, so storage and transfer shrink with it. Before writing a blob or an
+action result, mbx asks for it with a `HEAD`, and skips the write when the
+object is already there. A refused create-only `PUT` costs as much as a
+stored one, and on R2 a `HEAD` costs a twelfth of that. Clients that read
+layout `v1` do not see layout `v2` objects, so every machine sharing a bucket
+must run a release with the same layout.
 
 The action manifest lists the compilations mbx
 [predicts](/how-it-works#prediction-and-dep-info) for a workspace's

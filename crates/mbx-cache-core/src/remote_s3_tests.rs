@@ -51,7 +51,7 @@ fn test_store_with(
 /// The key a blob of these bytes lands on, under the test configuration.
 fn blob_path(digest: &CacheDigest) -> String {
     format!(
-        "/cache-bucket/acme/v1/blobs/{}/{}/{}",
+        "/cache-bucket/acme/v2/blobs/{}/{}/{}",
         digest.algorithm, digest.hash, digest.size
     )
 }
@@ -74,7 +74,7 @@ async fn a_blob_round_trips_through_its_content_addressed_key() {
             ),
         )
         .with_status(200)
-        .with_body(contents)
+        .with_body(zstd::bulk::compress(contents, BLOB_ZSTD_LEVEL).unwrap())
         .expect(1)
         .create_async()
         .await;
@@ -98,7 +98,7 @@ async fn a_blob_that_fails_verification_is_refused() {
     server
         .mock("GET", blob_path(&digest).as_str())
         .with_status(200)
-        .with_body(b"something else!!!!")
+        .with_body(zstd::bulk::compress(b"something else!!!!", BLOB_ZSTD_LEVEL).unwrap())
         .create_async()
         .await;
     let staging = tempfile::tempdir().unwrap();
@@ -118,7 +118,7 @@ async fn a_blob_larger_than_its_digest_stops_being_read() {
     server
         .mock("GET", blob_path(&digest).as_str())
         .with_status(200)
-        .with_body(vec![b'x'; 4096])
+        .with_body(zstd::bulk::compress(&[b'x'; 4096], BLOB_ZSTD_LEVEL).unwrap())
         .create_async()
         .await;
     let staging = tempfile::tempdir().unwrap();
@@ -143,7 +143,7 @@ async fn storing_a_blob_writes_it_create_only() {
     let request = server
         .mock("PUT", blob_path(&digest).as_str())
         .match_header("if-none-match", "*")
-        .match_body(contents.to_vec())
+        .match_body(zstd::bulk::compress(contents, BLOB_ZSTD_LEVEL).unwrap())
         .with_status(200)
         .expect(1)
         .create_async()
@@ -158,6 +158,89 @@ async fn storing_a_blob_writes_it_create_only() {
         .unwrap();
 
     request.assert_async().await;
+}
+
+#[tokio::test]
+async fn a_blob_restores_into_memory_from_its_frame() {
+    let mut server = mockito::Server::new_async().await;
+    let contents = b"a small cached record";
+    let digest = CacheDigest::blake3(contents);
+    server
+        .mock("GET", blob_path(&digest).as_str())
+        .with_status(200)
+        .with_body(zstd::bulk::compress(contents, BLOB_ZSTD_LEVEL).unwrap())
+        .create_async()
+        .await;
+
+    let bytes = test_store(&server)
+        .get_blob(&digest, "application/octet-stream")
+        .await
+        .unwrap();
+
+    assert_eq!(bytes, contents);
+}
+
+#[tokio::test]
+async fn a_blob_the_store_already_holds_is_not_written_again() {
+    let mut server = mockito::Server::new_async().await;
+    let contents = b"stored by another job";
+    let digest = CacheDigest::blake3(contents);
+    let lookup = server
+        .mock("HEAD", blob_path(&digest).as_str())
+        .with_status(200)
+        .expect(1)
+        .create_async()
+        .await;
+    let write = server
+        .mock("PUT", blob_path(&digest).as_str())
+        .expect(0)
+        .create_async()
+        .await;
+
+    test_store(&server)
+        .put_blob(&BlobUpload {
+            digest,
+            source: BlobSource::Bytes(contents.to_vec()),
+        })
+        .await
+        .unwrap();
+
+    lookup.assert_async().await;
+    write.assert_async().await;
+}
+
+#[tokio::test]
+async fn an_action_result_the_store_already_holds_is_not_written_again() {
+    let mut server = mockito::Server::new_async().await;
+    let action = CacheDigest::blake3(b"an action");
+    let path = format!(
+        "/cache-bucket/acme/v2/action-results/blake3/{}/{}",
+        action.hash, action.size
+    );
+    let lookup = server
+        .mock("HEAD", path.as_str())
+        .with_status(200)
+        .expect(1)
+        .create_async()
+        .await;
+    let write = server
+        .mock("PUT", path.as_str())
+        .expect(0)
+        .create_async()
+        .await;
+
+    test_store(&server)
+        .put_action_result(&RemoteActionResult {
+            action,
+            metadata: None,
+            output_root: None,
+            version: 1,
+        })
+        .await
+        .unwrap();
+
+    lookup.assert_async().await;
+    write.assert_async().await;
 }
 
 #[tokio::test]
@@ -222,14 +305,15 @@ async fn a_file_backed_blob_is_streamed_with_its_length() {
     let mut server = mockito::Server::new_async().await;
     let contents = vec![b'z'; 128 * 1024];
     let digest = CacheDigest::blake3(&contents);
+    let frame = zstd::stream::encode_all(contents.as_slice(), BLOB_ZSTD_LEVEL).unwrap();
     let request = server
         .mock("PUT", blob_path(&digest).as_str())
-        .match_header("content-length", contents.len().to_string().as_str())
+        .match_header("content-length", frame.len().to_string().as_str())
         // A streamed body is not hashed, so the signature covers everything
         // about the request except bytes TLS and the content address stand
         // behind.
         .match_header("x-amz-content-sha256", "UNSIGNED-PAYLOAD")
-        .match_body(contents.to_vec())
+        .match_body(frame)
         .with_status(200)
         .expect(1)
         .create_async()
@@ -256,7 +340,7 @@ async fn a_missing_action_result_is_a_miss_rather_than_an_error() {
         .mock(
             "GET",
             format!(
-                "/cache-bucket/acme/v1/action-results/blake3/{}/{}",
+                "/cache-bucket/acme/v2/action-results/blake3/{}/{}",
                 action.hash, action.size
             )
             .as_str(),
@@ -284,7 +368,7 @@ async fn an_action_result_naming_another_action_is_refused() {
         .mock(
             "GET",
             format!(
-                "/cache-bucket/acme/v1/action-results/blake3/{}/{}",
+                "/cache-bucket/acme/v2/action-results/blake3/{}/{}",
                 action.hash, action.size
             )
             .as_str(),
@@ -317,7 +401,7 @@ async fn an_action_result_naming_another_action_is_refused() {
 /// The key a task action manifest lands on.
 fn manifest_path(key: &CacheDigest) -> String {
     format!(
-        "/cache-bucket/acme/v1/action-manifests/blake3/{}/{}",
+        "/cache-bucket/acme/v2/action-manifests/blake3/{}/{}",
         key.hash, key.size
     )
 }
@@ -669,7 +753,7 @@ async fn requiring_conditional_writes_refuses_a_store_without_them() {
 async fn a_reachable_bucket_passes_the_connection_probe() {
     let mut server = mockito::Server::new_async().await;
     let request = server
-        .mock("GET", "/cache-bucket/acme/v1/connectivity-probe")
+        .mock("GET", "/cache-bucket/acme/v2/connectivity-probe")
         .with_status(404)
         .expect(1)
         .create_async()
@@ -685,7 +769,7 @@ async fn a_reachable_bucket_passes_the_connection_probe() {
 #[tokio::test]
 async fn connection_probe_waits_for_retry_after_before_retrying() {
     let mut server = mockito::Server::new_async().await;
-    let path = "/cache-bucket/acme/v1/connectivity-probe";
+    let path = "/cache-bucket/acme/v2/connectivity-probe";
     let throttled = server
         .mock("GET", path)
         .with_status(503)
@@ -735,7 +819,7 @@ fn retry_after_accepts_http_dates_and_ignores_invalid_values() {
 async fn rejected_credentials_are_named_in_the_connection_probe() {
     let mut server = mockito::Server::new_async().await;
     server
-        .mock("GET", "/cache-bucket/acme/v1/connectivity-probe")
+        .mock("GET", "/cache-bucket/acme/v2/connectivity-probe")
         .with_status(403)
         .with_body(s3_error_body("SignatureDoesNotMatch"))
         .create_async()
@@ -753,7 +837,7 @@ async fn a_least_privilege_policy_still_passes_the_connection_probe() {
     // reporting it absent -- and the probe key is never written. A working
     // configuration must not be reported as broken credentials.
     server
-        .mock("GET", "/cache-bucket/acme/v1/connectivity-probe")
+        .mock("GET", "/cache-bucket/acme/v2/connectivity-probe")
         .with_status(403)
         .with_body(s3_error_body("AccessDenied"))
         .create_async()
@@ -767,7 +851,7 @@ async fn a_refused_read_is_a_miss_rather_than_a_failed_build() {
     let mut server = mockito::Server::new_async().await;
     let action = CacheDigest::blake3(b"an action");
     let path = format!(
-        "/cache-bucket/acme/v1/action-results/blake3/{}/{}",
+        "/cache-bucket/acme/v2/action-results/blake3/{}/{}",
         action.hash, action.size
     );
     server
@@ -793,7 +877,7 @@ async fn credentials_s3_itself_rejected_are_not_mistaken_for_a_miss() {
     let mut server = mockito::Server::new_async().await;
     let action = CacheDigest::blake3(b"an action");
     let path = format!(
-        "/cache-bucket/acme/v1/action-results/blake3/{}/{}",
+        "/cache-bucket/acme/v2/action-results/blake3/{}/{}",
         action.hash, action.size
     );
     server
@@ -817,7 +901,7 @@ async fn credentials_s3_itself_rejected_are_not_mistaken_for_a_miss() {
 async fn a_bucket_in_another_region_says_which_one() {
     let mut server = mockito::Server::new_async().await;
     server
-        .mock("GET", "/cache-bucket/acme/v1/connectivity-probe")
+        .mock("GET", "/cache-bucket/acme/v2/connectivity-probe")
         .with_status(301)
         .with_header("x-amz-bucket-region", "eu-west-1")
         .create_async()
@@ -832,7 +916,7 @@ async fn a_bucket_in_another_region_says_which_one() {
 async fn temporary_credentials_send_their_session_token() {
     let mut server = mockito::Server::new_async().await;
     let request = server
-        .mock("GET", "/cache-bucket/acme/v1/connectivity-probe")
+        .mock("GET", "/cache-bucket/acme/v2/connectivity-probe")
         .match_header("x-amz-security-token", "session-token")
         .with_status(200)
         .expect(1)
@@ -980,7 +1064,7 @@ fn keys_are_laid_out_under_the_prefix_namespace_and_layout_version() {
             .unwrap()
             .path()
             .ends_with(&format!(
-                "/cache-bucket/teams/backend/acme/v1/blobs/blake3/{}/7",
+                "/cache-bucket/teams/backend/acme/v2/blobs/blake3/{}/7",
                 digest.hash
             ))
     );
@@ -1143,7 +1227,7 @@ async fn lapsed_instance_role_credentials_are_renewed_before_signing() {
     let (metadata, lookup) = metadata_service().await;
     let mut server = mockito::Server::new_async().await;
     let request = server
-        .mock("GET", "/cache-bucket/acme/v1/connectivity-probe")
+        .mock("GET", "/cache-bucket/acme/v2/connectivity-probe")
         .match_header("authorization", signed_with("ASIARENEWED"))
         .match_header("x-amz-security-token", "renewed-token")
         .with_status(200)
@@ -1171,7 +1255,7 @@ async fn credentials_inside_the_renewal_margin_are_renewed_in_the_background() {
     let (metadata, lookup) = metadata_service().await;
     let mut server = mockito::Server::new_async().await;
     let request = server
-        .mock("GET", "/cache-bucket/acme/v1/connectivity-probe")
+        .mock("GET", "/cache-bucket/acme/v2/connectivity-probe")
         .match_header("authorization", signed_with("AKIDEXAMPLE"))
         .with_status(200)
         .expect(1)
@@ -1203,7 +1287,7 @@ async fn a_metadata_service_that_hangs_does_not_stall_requests() {
     });
     let mut server = mockito::Server::new_async().await;
     let request = server
-        .mock("GET", "/cache-bucket/acme/v1/connectivity-probe")
+        .mock("GET", "/cache-bucket/acme/v2/connectivity-probe")
         .match_header("authorization", signed_with("AKIDEXAMPLE"))
         .with_status(200)
         .expect(3)
@@ -1235,7 +1319,7 @@ async fn credentials_with_time_left_are_not_renewed() {
         .await;
     let mut server = mockito::Server::new_async().await;
     let request = server
-        .mock("GET", "/cache-bucket/acme/v1/connectivity-probe")
+        .mock("GET", "/cache-bucket/acme/v2/connectivity-probe")
         .match_header("authorization", signed_with("AKIDEXAMPLE"))
         .with_status(200)
         .expect(1)
@@ -1264,7 +1348,7 @@ async fn a_failed_renewal_keeps_the_current_credentials_and_backs_off() {
         .await;
     let mut server = mockito::Server::new_async().await;
     let request = server
-        .mock("GET", "/cache-bucket/acme/v1/connectivity-probe")
+        .mock("GET", "/cache-bucket/acme/v2/connectivity-probe")
         .match_header("authorization", signed_with("AKIDEXAMPLE"))
         .with_status(200)
         .expect(4)
@@ -1298,7 +1382,7 @@ async fn a_failed_renewal_keeps_the_current_credentials_and_backs_off() {
 async fn rejected_credentials_name_where_they_came_from() {
     let mut server = mockito::Server::new_async().await;
     server
-        .mock("GET", "/cache-bucket/acme/v1/connectivity-probe")
+        .mock("GET", "/cache-bucket/acme/v2/connectivity-probe")
         .with_status(403)
         .with_body(s3_error_body("InvalidAccessKeyId"))
         .create_async()
@@ -1333,7 +1417,7 @@ async fn bad_request_token_errors_are_rejected_with_environment_hint() {
     for code in ["ExpiredToken", "TokenRefreshRequired", "InvalidToken"] {
         let mut server = mockito::Server::new_async().await;
         server
-            .mock("GET", "/cache-bucket/acme/v1/connectivity-probe")
+            .mock("GET", "/cache-bucket/acme/v2/connectivity-probe")
             .with_status(400)
             .with_body(s3_error_body(code))
             .create_async()
@@ -1352,7 +1436,7 @@ async fn bad_request_token_errors_are_rejected_with_environment_hint() {
 async fn unrelated_bad_request_fails_the_connection_probe_without_a_credential_hint() {
     let mut server = mockito::Server::new_async().await;
     server
-        .mock("GET", "/cache-bucket/acme/v1/connectivity-probe")
+        .mock("GET", "/cache-bucket/acme/v2/connectivity-probe")
         .with_status(400)
         .with_body(s3_error_body("InvalidRequest"))
         .create_async()
@@ -1376,7 +1460,7 @@ async fn expired_role_credentials_name_renewal_and_clocks_not_permissions() {
     for status in [400, 403] {
         let mut server = mockito::Server::new_async().await;
         server
-            .mock("GET", "/cache-bucket/acme/v1/connectivity-probe")
+            .mock("GET", "/cache-bucket/acme/v2/connectivity-probe")
             .with_status(status)
             .with_body(s3_error_body("ExpiredToken"))
             .create_async()
@@ -1584,7 +1668,7 @@ async fn a_store_that_answers_with_misses_and_errors_stays_reachable() {
     let failing = CacheDigest::blake3(b"a server error");
     let path = |action: &CacheDigest| {
         format!(
-            "/cache-bucket/acme/v1/action-results/blake3/{}/{}",
+            "/cache-bucket/acme/v2/action-results/blake3/{}/{}",
             action.hash, action.size
         )
     };
@@ -1654,7 +1738,17 @@ async fn a_slow_upload_to_a_bucket_outlasts_the_read_timeout() {
         ..config(&mockito)
     })
     .unwrap();
-    let payload = vec![7; 48 * 1024 * 1024];
+    // Incompressible bytes so the zstd frame stays above 20 MiB and paced
+    // reads genuinely outlast the 2s read timeout.
+    let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+    let payload: Vec<u8> = (0..(28 * 1024 * 1024 / 8))
+        .flat_map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state.to_le_bytes()
+        })
+        .collect();
     let started_at = Instant::now();
 
     store
@@ -1732,12 +1826,35 @@ async fn stops_uploading_once_failed_uploads_exhaust_the_stall_budget() {
     let first = CacheDigest::blake3(b"first upload");
     let second = CacheDigest::blake3(b"second upload");
     // `expect(1)` is the assertion: once the first upload has spent the budget
-    // the second must not reach the store.
+    // neither a HEAD lookup nor a PUT for later uploads may reach the store.
     let request = server
         .mock("PUT", blob_path(&first).as_str())
         .with_status(503)
         .with_body(s3_error_body("ServiceUnavailable"))
         .expect(1)
+        .create_async()
+        .await;
+    let second_head = server
+        .mock("HEAD", blob_path(&second).as_str())
+        .expect(0)
+        .create_async()
+        .await;
+    let action = RemoteActionResult {
+        action: CacheDigest::blake3(b"action"),
+        metadata: None,
+        output_root: None,
+        version: 1,
+    };
+    let action_head = server
+        .mock(
+            "HEAD",
+            format!(
+                "/cache-bucket/acme/v2/action-results/blake3/{}/{}",
+                action.action.hash, action.action.size
+            )
+            .as_str(),
+        )
+        .expect(0)
         .create_async()
         .await;
     let mut store = test_store(&server);
@@ -1762,12 +1879,6 @@ async fn stops_uploading_once_failed_uploads_exhaust_the_stall_budget() {
         "{error}"
     );
     // Action results and manifests are uploads too, and stop with the blobs.
-    let action = RemoteActionResult {
-        action: CacheDigest::blake3(b"action"),
-        metadata: None,
-        output_root: None,
-        version: 1,
-    };
     let error = store
         .put_action_result(&action)
         .await
@@ -1777,6 +1888,8 @@ async fn stops_uploading_once_failed_uploads_exhaust_the_stall_budget() {
         "{error}"
     );
     request.assert_async().await;
+    second_head.assert_async().await;
+    action_head.assert_async().await;
 }
 
 #[tokio::test]
@@ -1940,4 +2053,142 @@ async fn a_manifest_refresh_is_not_charged_to_the_upload_budget() {
     assert!(!error.to_string().contains("abandoned"), "{error}");
     assert!(!store.writes_abandoned());
     request.assert_async().await;
+}
+
+#[tokio::test]
+async fn a_throttled_head_spends_the_upload_budget_without_writing() {
+    let mut server = mockito::Server::new_async().await;
+    let digest = CacheDigest::blake3(b"throttled head");
+    let head = server
+        .mock("HEAD", blob_path(&digest).as_str())
+        .with_status(503)
+        .with_header("retry-after", "3600")
+        .expect(1)
+        .create_async()
+        .await;
+    let write = server
+        .mock("PUT", blob_path(&digest).as_str())
+        .expect(0)
+        .create_async()
+        .await;
+    let mut store = test_store_with(&server, Duration::from_secs(1), 3);
+    store.set_write_stall_budget(Duration::from_secs(30));
+
+    let error = tokio::time::timeout(
+        Duration::from_secs(10),
+        store.put_blob(&BlobUpload {
+            digest,
+            source: BlobSource::Bytes(b"throttled head".to_vec()),
+        }),
+    )
+    .await
+    .expect("HEAD abandons instead of sleeping out Retry-After")
+    .expect_err("the upload is abandoned");
+
+    assert!(
+        error.to_string().contains("uploads were abandoned"),
+        "{error}"
+    );
+    assert!(store.writes_abandoned());
+    head.assert_async().await;
+    write.assert_async().await;
+}
+
+#[tokio::test]
+async fn a_transient_head_failure_retries_then_skips_the_write() {
+    let mut server = mockito::Server::new_async().await;
+    let contents = b"already present after retry";
+    let digest = CacheDigest::blake3(contents);
+    let throttled = server
+        .mock("HEAD", blob_path(&digest).as_str())
+        .with_status(503)
+        .expect(1)
+        .create_async()
+        .await;
+    let present = server
+        .mock("HEAD", blob_path(&digest).as_str())
+        .with_status(200)
+        .expect(1)
+        .create_async()
+        .await;
+    let write = server
+        .mock("PUT", blob_path(&digest).as_str())
+        .expect(0)
+        .create_async()
+        .await;
+    let store = test_store_with(&server, Duration::from_secs(1), 1);
+
+    store
+        .put_blob(&BlobUpload {
+            digest,
+            source: BlobSource::Bytes(contents.to_vec()),
+        })
+        .await
+        .unwrap();
+
+    throttled.assert_async().await;
+    present.assert_async().await;
+    write.assert_async().await;
+}
+
+#[tokio::test]
+async fn a_blob_download_retries_after_a_mid_stream_disconnect() {
+    use std::io::{BufRead, Write};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let contents = vec![b'a'; 64 * 1024];
+    let digest = CacheDigest::blake3(&contents);
+    let frame = zstd::bulk::compress(&contents, BLOB_ZSTD_LEVEL).unwrap();
+    let served = frame.clone();
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let server_attempts = Arc::clone(&attempts);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint: Url = format!("http://{}", listener.local_addr().unwrap())
+        .parse()
+        .unwrap();
+    std::thread::spawn(move || {
+        for _ in 0..2 {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = std::io::BufReader::new(stream);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                    break;
+                }
+            }
+            let attempt = server_attempts.fetch_add(1, Ordering::SeqCst);
+            let socket = reader.get_mut();
+            let _ = write!(
+                socket,
+                "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                served.len()
+            );
+            if attempt == 0 {
+                let half = (served.len() / 2).max(1);
+                let _ = socket.write_all(&served[..half]);
+            } else {
+                let _ = socket.write_all(&served);
+            }
+            let _ = socket.flush();
+        }
+    });
+
+    let mockito = mockito::Server::new_async().await;
+    let store = S3RemoteCache::new(S3RemoteCacheConfig {
+        endpoint: Some(endpoint),
+        retries: 1,
+        download_timeout: Duration::from_secs(5),
+        ..config(&mockito)
+    })
+    .unwrap();
+    let staging = tempfile::tempdir().unwrap();
+
+    let downloaded = store
+        .get_blob_file(&digest, staging.path())
+        .await
+        .expect("mid-stream disconnect is retried and succeeds on the second attempt");
+
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    assert_eq!(fs::read(downloaded.path()).unwrap(), contents);
 }
