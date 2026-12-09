@@ -1,0 +1,45 @@
+# The fork releases one binary, mbx, as GitHub Release tarballs only.
+# Its version and FORK-CHANGELOG.md change inside the fork-tooling patch:
+# `ver bump` writes them from the .changeset fragments, and
+# `mise run fork patch refresh` captures them. A Version PR would add a commit
+# outside the patch stack, so .github/workflows/fork-release.yml opens none.
+# A bump changes mbx's own entry in Cargo.lock, which `after` refreshes.
+prepare:
+  after: [cargo, update, --workspace]
+  stage: [Cargo.lock]
+
+# Every fork version is a vsh prerelease of the upstream version it builds on,
+# so it never takes an upstream version number.
+packages:
+  - name: mbx
+    path: crates/mbx/Cargo.toml
+    publisher: none
+    changelog: FORK-CHANGELOG.md
+    prerelease: vsh
+
+# GitHub's hosted Linux runners, free for a public repo. Each musl build runs
+# natively on its own architecture, so actions/musl-tools supplies a native
+# musl-gcc for the C that aws-lc-sys, blake3 and zstd compile.
+runners:
+  x64:
+    labels: [ubuntu-26.04]
+  arm64:
+    labels: [ubuntu-26.04-arm]
+
+# The tarball names and the single mbx entry inside them are the layout
+# mr-boxington-action downloads from upstream releases, so its
+# mbx-repository input switches to this fork with no other change.
+assets:
+  bin: mbx
+  build: [cargo, build, --release, --locked, --package, mbx, --target, "{triple}"]
+  linux-x64-musl:
+    runner: x64
+    tarball: mbx-x86_64-unknown-linux-musl.tar.gz
+  linux-arm64-musl:
+    runner: arm64
+    tarball: mbx-aarch64-unknown-linux-musl.tar.gz
+
+changelog:
+  internal_authors:
+    - any-victor
+    - "github-actions[bot]"

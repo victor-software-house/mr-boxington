@@ -1,0 +1,38 @@
+name: Fork release
+
+# verctl's reusable release workflow, on every push to downstream and on
+# demand. It plans each version commit whose Release is incomplete, builds the
+# musl tarballs .config/ver.yaml declares, and publishes the Release with its
+# tag. The version and FORK-CHANGELOG.md change inside the fork-tooling patch,
+# so no Version PR runs.
+on:
+  push:
+    branches: [downstream]
+  workflow_dispatch:
+
+# One release run at a time. A newer run waits instead of cancelling one that
+# may be publishing. The "-caller" part keeps this group apart from the called
+# workflow's own group.
+concurrency:
+  group: ${{ github.workflow }}-caller-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  release:
+    # GitHub checks every called job's permissions when the run starts, so
+    # the grant covers the skipped Version PR job too.
+    permissions:
+      contents: write # tags, the draft Release, and its tarballs
+      pull-requests: write # the Version PR job, which version-pr: false skips
+      id-token: write # tool downloads through the release mirror
+      attestations: write # the asset and publish jobs request it
+    uses: victor-software-house/verctl/.github/workflows/release.yml@eff4fb1aec59240db1ef139383913a69275cc9cd # v0.10.0-rc.7
+    with:
+      version-pr: false
+      mise-version: 2026.12.4
+      mise-env: release
+    secrets:
+      release-mirror-url: ${{ secrets.RELEASE_MIRROR_URL }}
+      release-mirror-ci-key: ${{ secrets.RELEASE_MIRROR_CI_KEY }}
