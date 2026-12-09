@@ -23,6 +23,7 @@ use crate::{
     retry_async,
 };
 use eyre::{Result, bail, eyre};
+use futures_util::TryStreamExt;
 use log::warn;
 use reqwest::StatusCode;
 use reqwest::header::{CONTENT_LENGTH, ETAG, IF_MATCH, IF_NONE_MATCH, RETRY_AFTER};
@@ -31,14 +32,18 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use url::Url;
 
 /// The object-key layout this client reads and writes.
 ///
 /// Independent of the protocol version, which describes a wire format rather
-/// than a bucket layout, though today they are both 1.
-const LAYOUT_VERSION: u8 = 1;
+/// than a bucket layout. Layout 2 stores each blob as one zstd frame, so a
+/// client reading layout 1's raw blobs never meets one.
+const LAYOUT_VERSION: u8 = 2;
+/// zstd level for stored blobs: about a quarter of the size of compiler output
+/// at hundreds of MB/s per core, so neither upload nor restore waits on it.
+const BLOB_ZSTD_LEVEL: i32 = 3;
 /// Object read to prove an endpoint answers, credentials work, and the bucket
 /// exists. It is never written, so a diagnostic stays read-only.
 const CONNECTIVITY_PROBE_KEY: &str = "connectivity-probe";
@@ -498,17 +503,23 @@ impl S3RemoteCache {
             );
         }
         let url = self.object_url(ObjectKind::Blob, digest)?;
+        let limit = compressed_bound(digest.size);
         retry_async("GET", &url, self.retries, || async {
             let mut response = self.get(&url).await?;
-            // Stop reading as soon as the response outgrows the digest it claims
-            // to satisfy, exactly as the protocol client does.
-            let mut bytes = Vec::new();
+            // Stop reading as soon as the frame outgrows anything that could
+            // decode to the digest it claims to satisfy.
+            let mut frame = Vec::new();
             while let Some(chunk) = response.chunk().await? {
-                if bytes.len() as u64 + chunk.len() as u64 > digest.size {
+                if frame.len() as u64 + chunk.len() as u64 > limit {
                     bail!("remote cache blob exceeded the size of its digest");
                 }
-                bytes.extend_from_slice(&chunk);
+                frame.extend_from_slice(&chunk);
             }
+            // The capacity is the digest's size, so a frame that inflates past
+            // it fails here instead of allocating what it asks for.
+            let bytes = zstd::bulk::decompress(&frame, digest.size as usize).map_err(|error| {
+                eyre!("remote cache blob is not a zstd frame of its digest's size: {error}")
+            })?;
             if !digest.matches_bytes(&bytes)? {
                 bail!("remote cache blob failed digest verification");
             }
@@ -530,18 +541,28 @@ impl S3RemoteCache {
             );
         }
         let url = self.object_url(ObjectKind::Blob, digest)?;
+        let limit = compressed_bound(digest.size);
         let download = retry_async("GET", &url, self.retries, || async {
-            let mut response = self.get(&url).await?;
+            let response = self.get(&url).await?;
             fs::create_dir_all(staging_dir)?;
             let temporary = crate::shared_tempfile_builder().tempfile_in(staging_dir)?;
             let mut output = tokio::fs::File::from_std(temporary.reopen()?);
-            let mut written = 0u64;
-            while let Some(chunk) = response.chunk().await? {
-                written += chunk.len() as u64;
-                if written > digest.size {
-                    bail!("remote cache blob exceeded the size of its digest");
-                }
-                output.write_all(&chunk).await?;
+            // Decoded as it arrives, reading no more of the frame than could
+            // decode to the digest and writing one byte past it at most, which
+            // is enough to tell an oversized blob from a complete one.
+            let frame = tokio_util::io::StreamReader::new(
+                response.bytes_stream().map_err(std::io::Error::other),
+            )
+            .take(limit);
+            let mut decoder =
+                std::pin::pin!(async_compression::tokio::bufread::ZstdDecoder::new(frame));
+            let written = tokio::io::copy(&mut decoder.as_mut().take(digest.size + 1), &mut output)
+                .await
+                .map_err(|error| {
+                    eyre!("remote cache blob is not a readable zstd frame: {error}")
+                })?;
+            if written > digest.size {
+                bail!("remote cache blob exceeded the size of its digest");
             }
             output.flush().await?;
             drop(output);
@@ -636,6 +657,9 @@ impl S3RemoteCache {
 
     pub(crate) async fn put_action_result(&self, result: &RemoteActionResult) -> Result<()> {
         let url = self.object_url(ObjectKind::ActionResult, &result.action)?;
+        if self.holds(&url).await? {
+            return Ok(());
+        }
         let body = serde_json::to_vec(result)?;
         retry_async("PUT", &url, self.retries, || async {
             // Storing the same record twice is not an error: the key is its
@@ -781,14 +805,55 @@ impl S3RemoteCache {
     pub(crate) async fn put_blob(&self, upload: &BlobUpload) -> Result<()> {
         upload.digest.validate()?;
         let url = self.object_url(ObjectKind::Blob, &upload.digest)?;
-        retry_async("PUT", &url, self.retries, || async {
-            match &upload.source {
-                BlobSource::Bytes(bytes) => self.put_create(&url, bytes).await.map(drop),
-                BlobSource::File(file) => self.put_create_file(&url, file.path()).await,
-                BlobSource::Path(path) => self.put_create_file(&url, path).await,
+        if self.holds(&url).await? {
+            return Ok(());
+        }
+        match &upload.source {
+            BlobSource::Bytes(bytes) => {
+                let frame = zstd::bulk::compress(bytes, BLOB_ZSTD_LEVEL)?;
+                retry_async("PUT", &url, self.retries, || async {
+                    self.put_create(&url, &frame).await.map(drop)
+                })
+                .await
             }
+            BlobSource::File(file) => self.put_compressed_file(&url, file.path()).await,
+            BlobSource::Path(path) => self.put_compressed_file(&url, path).await,
+        }
+    }
+
+    /// Compress a file into a temporary frame once, then store that frame.
+    ///
+    /// S3 needs the length before the body, so the frame is written out
+    /// rather than compressed as it streams.
+    async fn put_compressed_file(&self, url: &Url, path: &Path) -> Result<()> {
+        let source = path.to_path_buf();
+        let frame = tokio::task::spawn_blocking(move || -> Result<tempfile::NamedTempFile> {
+            let input = fs::File::open(&source)?;
+            let mut frame = tempfile::NamedTempFile::new()?;
+            zstd::stream::copy_encode(input, frame.as_file_mut(), BLOB_ZSTD_LEVEL)?;
+            Ok(frame)
+        })
+        .await??;
+        retry_async("PUT", url, self.retries, || async {
+            self.put_create_file(url, frame.path()).await
         })
         .await
+    }
+
+    /// Whether the store already holds the object at `url`.
+    ///
+    /// Content-addressed objects never change, so one that exists needs no
+    /// write. On R2 a `HEAD` is a Class B read at a twelfth of the price of
+    /// the Class A `PUT` that the store would refuse with `412`. Anything
+    /// but success, including the `403` a policy without `s3:ListBucket`
+    /// gives for an absent key, leaves the decision to the create-only write.
+    async fn holds(&self, url: &Url) -> Result<bool> {
+        let response = self
+            .signed(reqwest::Method::HEAD, url, &PayloadHash::empty())
+            .await?
+            .send()
+            .await?;
+        Ok(response.status().is_success())
     }
 
     /// Store bytes under a key that is their content address.
@@ -942,6 +1007,14 @@ impl S3RemoteCache {
 }
 
 /// A concurrent conditional write, which S3 asks callers to retry.
+/// The most bytes zstd can emit for `size` bytes of input, so a download is
+/// cut off once it could no longer decode to its digest.
+fn compressed_bound(size: u64) -> u64 {
+    usize::try_from(size).map_or(u64::MAX, |size| {
+        zstd::zstd_safe::compress_bound(size) as u64
+    })
+}
+
 fn conditional_request_conflict(url: &Url) -> eyre::Report {
     eyre::Report::new(TransientRequest::Other("conditional request conflict")).wrap_err(format!(
         "a concurrent conditional write to {url} conflicted"

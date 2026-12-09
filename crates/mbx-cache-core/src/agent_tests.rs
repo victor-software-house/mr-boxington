@@ -2914,7 +2914,7 @@ async fn a_store_without_conditional_writes_keeps_a_concurrent_writers_predictio
         .unwrap();
     let (_, selector) = CacheAgent::task_manifest_selector(&task).unwrap();
     let path = format!(
-        "/cache-bucket/test/v1/action-manifests/blake3/{}/{}",
+        "/cache-bucket/test/v2/action-manifests/blake3/{}/{}",
         selector.hash, selector.size
     );
     let manifest_with = |predictions: Vec<ActionPrediction>| {
