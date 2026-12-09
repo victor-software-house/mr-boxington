@@ -1,0 +1,44 @@
+name: Fork CI
+
+# The upstream workflows are disabled in this fork, which keeps its patches on
+# downstream. This checks the crates the source patches change on Linux and
+# Windows; the release run builds mbx itself for each archive.
+on:
+  push:
+    branches: [downstream]
+  pull_request:
+    branches: [downstream]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Verify (${{ matrix.runner }})
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-26.04, windows-2025]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Format
+        if: runner.os == 'Linux'
+        run: cargo fmt --all --check
+      - name: Lint
+        run: cargo clippy --locked -p mbx-cache-core -p mbx --bins --lib --tests -- -D warnings
+      - name: Test mbx-cache-core
+        run: cargo test --locked -p mbx-cache-core --lib
+      - name: Test rustdoc unit tests
+        run: cargo test --locked -p mbx --lib rustdoc::tests
+      - name: Test doctor
+        run: cargo test --locked -p mbx --test doctor
