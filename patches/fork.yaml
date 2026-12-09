@@ -1,0 +1,95 @@
+%YAML 1.2
+---
+schema: 2
+downstream:
+  remote: origin
+  branch: downstream
+  recovery_tag_prefix: forkctl/recovery
+  publish: append
+upstream:
+  remote: upstream
+  url: https://github.com/jdx/mr-boxington.git
+  fetch_ref: refs/heads/main
+base:
+  target:
+    type: tag
+    selector: refs/tags/v2.0.1
+    commit: 8e451a44297f6436d4c8c016f803b81696e2bf4a
+    tag_object: 0e837b24528671136b4ab99cc21f79ea197ccff3
+  canonical: 8e451a44297f6436d4c8c016f803b81696e2bf4a
+  stack: 8e451a44297f6436d4c8c016f803b81696e2bf4a
+documents:
+  ledger: PATCHES.md
+  exports: patches/downstream
+bookkeeping_patch: fork-tooling
+patches:
+  - name: s3-compact-transfers
+    layer: source
+    purpose: >-
+      Store S3 remote cache blobs as zstd frames under key layout v2 and HEAD each
+      content-addressed object before writing it, so an R2 bucket stores and serves about
+      a quarter of the bytes and stops paying Class A writes that the store refuses
+      with 412.
+    upstream_status: not-submitted
+    drop_when: >-
+      Upstream mbx stores S3 blobs compressed and skips create-only writes of objects
+      the bucket already holds.
+    scope:
+      - crates/mbx-cache-core/src/remote_s3.rs
+      - crates/mbx-cache-core/src/remote_s3_tests.rs
+      - crates/mbx-cache-core/src/agent_tests.rs
+      - crates/mbx-cache-core/Cargo.toml
+      - Cargo.lock
+      - docs/remote-cache.md
+  - name: fork-tooling
+    layer: tooling
+    purpose: >-
+      Own fork policy, generated evidence, integration configuration, CI, and the
+      GitHub Release of mbx through verctl under a -vsh prerelease version.
+    upstream_status: "inappropriate: downstream-only fork maintenance"
+    drop_when: The downstream fork is retired.
+    scope:
+      - patches/fork.yaml
+      - PATCHES.md
+      - patches/downstream/**
+      - mise.toml
+      - .config/ver.yaml
+      - .changeset/**
+      - FORK-CHANGELOG.md
+      - .github/workflows/fork-*.yml
+      - mise.*.toml
+      - mise*.lock
+      - crates/mbx/Cargo.toml
+      - Cargo.lock
+      - tasks.yaml
+      - .config/packslip.toml
+      - .config/macos/**
+disabled_patches: []
+history:
+  - event: patch_removed
+    record:
+      patch:
+        name: vsh-release
+        layer: tooling
+        purpose: >-
+          Build the downstream mbx for Linux runners and publish it as an immutable
+          release under a -vsh.N version, in the asset layout mr-boxington-action installs.
+        upstream_status: "inappropriate: downstream-only release"
+        drop_when: The downstream mbx fork is retired.
+        scope:
+          - .github/workflows/vsh-release.yml
+          - crates/mbx/Cargo.toml
+          - Cargo.lock
+      commit: 9cfe787d44cc96b692b46ce372affb222cf7cce2
+      position: 1
+      reason: >-
+        The verctl release flow in fork-tooling replaces the hand-written release
+        workflow and version edit
+      recovery:
+        tag: forkctl/recovery/1796855222329447000-1dd1ac9065c8
+        tag_object: 682815c66f3b3e73861ba854a91f048c65dd6874
+        old_base: 97d83bf6bee6ea1b9d8d594c4c5c1acbe013ce27
+        old_tip: 1dd1ac9065c8bcba038c3b7b695450aa9052e716
+contracts:
+  allow_base: []
+  required_text: []

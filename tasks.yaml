@@ -1,0 +1,160 @@
+# yaml-language-server: $schema=https://raw.githubusercontent.com/victor-software-house/qctl/main/schema/tasks.schema.json
+schema_version: 6
+prefix: MBX
+active: MBX-002
+queue:
+  - id: MBX-002
+    title: Build release binaries with profile-guided optimization
+    scope: release
+    outcome: >-
+      Fork release binaries are built with upstream's PGO profile step, so the fork
+      runs as fast as an upstream release.
+    blocked_by: []
+    acceptance:
+      - The release build runs benchmarks/pgo.bash or its equivalent for each target, and a benchmark on one host shows the fork within noise of the upstream release of the same base.
+    patch: fork-tooling
+    notes:
+      - Gap M4. Upstream builds with PGO; the fork builds a plain release profile.
+
+  - id: MBX-003
+    title: Recognise mise and wrapper cargo shims in mbx doctor
+    scope: doctor
+    outcome: >-
+      mbx doctor reports Cargo routing correctly when cargo reaches mbx through
+      mise's mr_boxington wrapper or another shim, and still warns when plain cargo skips
+      mbx.
+    blocked_by: []
+    acceptance:
+      - A test covers a host where cargo reaches mbx through mise, with no warning, and a host where it does not, with the warning.
+    notes:
+      - Gap M9. Doctor checks only the shim mbx setup writes.
+
+  - id: MBX-004
+    title: Copy only the restored outputs Cargo rewrites
+    scope: restore
+    outcome: >-
+      cargo package and other verify builds work with hard-link restores on, so CI no
+      longer sets MBX_RESTORE_HARDLINK=0 and copies every hit.
+    blocked_by: []
+    acceptance:
+      - cargo package passes on ext4 with hard-link restores enabled, covered by a test.
+      - The templates drop MBX_RESTORE_HARDLINK from mise.ci.toml.
+    notes:
+      - Gap M10.
+
+  - id: MBX-005
+    title: Keep one stats report per job
+    scope: stats
+    outcome: >-
+      MBX_STATS_REPORT accumulates every Cargo command of a job, so a CI job reports
+      its total hits, misses and transfer bytes.
+    blocked_by: []
+    acceptance:
+      - Two Cargo commands with the same MBX_STATS_REPORT produce one report whose totals are the sum of both, covered by a test.
+    notes:
+      - Gap M11. Each command overwrites the file today.
+
+  - id: MBX-006
+    title: Expire outputs of removed compilers
+    scope: gc
+    outcome: >-
+      mbx gc drops outputs keyed to a rustc that is no longer installed, so a
+      toolchain bump needs no manual mbx gc --rustc-version on each host.
+    blocked_by: []
+    acceptance:
+      - After a toolchain switch, mbx gc removes the old compiler's outputs with default settings, covered by a test.
+    notes:
+      - Gap M13. gc.rustc_max_age defaults to none.
+archive:
+  - id: MBX-001
+    title: Release the signed macOS build with a packslip
+    scope: release
+    outcome: >-
+      Each fork release carries a Developer ID signed and notarized darwin-arm64
+      tarball, the two musl tarballs, and a signed packslip.sigstore.json, so mise installs
+      the fork on Macs and Linux.
+    patch: fork-tooling
+    notes:
+      - 'Gap M3: upstream mbx cannot read layout v2, so Macs and boxes miss every object CI writes until they run the fork.'
+    completed: 2026-12-10T02:03:14
+    evidence:
+      - Release run 48446868779 of v2.0.2-vsh.1 passed; the darwin-arm64 build is signed with Developer ID, notarized, and accepted by spctl as Notarized Developer ID.
+      - The packslip installed mbx 2.0.2-vsh.1 with its skill and completions on macOS arm64, on Linux x64 in ctl-core CI (pull request 442), and on Linux arm64 in a Debian trixie container.
+    disposition: completed
+horizon:
+  - id: MBX-007
+    title: Store build-script results that differ between runs
+    scope: store
+    outcome: Build-script results that vary between runs are stored or keyed so they stop rebuilding.
+    reason: research
+    open: >-
+      A reproduction shows why the local action key already holds a different
+      build-script result (libsqlite3-sys, aws-lc-rs).
+    notes:
+      - Gap M7.
+
+  - id: MBX-008
+    title: Cache coverage and rustdoc builds
+    scope: scheduler
+    outcome: Coverage and rustdoc builds hit the cache for the units mbx can cache.
+    reason: research
+    open: >-
+      A survey of the bypass reasons (rustdoc, cc-unknown-flag,
+      unknown-codegen-option) on a verctl coverage run names which ones mbx can cache.
+    notes:
+      - 'Gap M6: a verctl coverage run looked up 1 of about 800 units.'
+
+  - id: MBX-009
+    title: Schedule nextest processes
+    scope: scheduler
+    outcome: Parallel agents running nextest stay within the machine-wide build slots.
+    reason: evaluation
+    open: >-
+      MBX_NEXTEST_RUN in mbx 2.0 is measured against plain cargo test on one Linux
+      and one macOS host.
+    notes:
+      - Gap M5.
+
+  - id: MBX-010
+    title: Allow plain HTTP to private-network endpoints
+    scope: remote
+    outcome: mbx reaches a trusted private-network cache over plain HTTP without a proxy unit.
+    reason: deferred
+    open: >-
+      A consumer needs a non-loopback plain-HTTP cache endpoint.
+    notes:
+      - Gap M8.
+
+  - id: MBX-011
+    title: Fit the HTTP timeout to large uploads
+    scope: remote
+    outcome: Large uploads over a shared uplink finish with default settings.
+    reason: evaluation
+    open: >-
+      A check shows whether mbx 2.0 stall budgets upload 170 MB blobs over a 13.5
+      MB/s shared uplink without MBX_HTTP_TIMEOUT.
+    notes:
+      - Gap M12.
+
+  - id: MBX-012
+    title: Serve the cache protocol from a Worker in front of R2
+    scope: remote
+    outcome: Clients read and write the R2 cache through a Worker with batched lookups, so no client sends HEAD or LIST to R2.
+    reason: research
+    open: >-
+      A design compares a Worker that speaks the mbx cache-server protocol
+      (compression, packs, batched lookups, an existence index in KV or D1) with the plain S3
+      backend on R2 operation counts.
+    notes:
+      - Removes the per-object HEAD before each write.
+
+  - id: MBX-013
+    title: Extend the scheduler and remote cache beyond Cargo
+    scope: scheduler
+    outcome: Other build stacks we use share the scheduler and the R2 cache.
+    reason: research
+    open: >-
+      A survey names which of Go, Turbo, Swift and C compilers can share the mbx
+      scheduler and remote store.
+    notes:
+      - Requested for Go, Turbo, Swift and C builds.
