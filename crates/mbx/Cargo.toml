@@ -1,6 +1,6 @@
 [package]
 name = "mbx"
-version = "2.0.1"
+version = "2.0.2-vsh.1"
 description = "A build cache for Rust projects"
 edition.workspace = true
 rust-version.workspace = true

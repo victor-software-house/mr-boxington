@@ -1,0 +1,607 @@
+s3-compact-transfers
+
+From: Victor Araújo <victor@victor-software-house.com>
+
+Downstream-Reason: Store S3 remote cache blobs as zstd frames under key layout v2 and HEAD each content-addressed object before writing it, so an R2 bucket stores and serves about a quarter of the bytes and stops paying Class A writes that the store refuses with 412.
+Upstream-Status: not-submitted
+Drop-When: Upstream mbx stores S3 blobs compressed and skips create-only writes of objects the bucket already holds.
+---
+ crates/mbx-cache-core/Cargo.toml             |    2 
+ crates/mbx-cache-core/src/agent_tests.rs     |    2 
+ crates/mbx-cache-core/src/remote_s3.rs       |  113 +++++++++++++++++----
+ crates/mbx-cache-core/src/remote_s3_tests.rs |  142 +++++++++++++++++++++-----
+ docs/remote-cache.md                         |   11 ++
+ 5 files changed, 217 insertions(+), 53 deletions(-)
+
+diff --git a/crates/mbx-cache-core/Cargo.toml b/crates/mbx-cache-core/Cargo.toml
+index 3a01f4874b5d46328bec15a318330106937d62d6..7bb1e7ac40eea1a3a541e8d1e8c1845b8fb3f759 100644
+--- a/crates/mbx-cache-core/Cargo.toml
++++ b/crates/mbx-cache-core/Cargo.toml
+@@ -46,10 +46,10 @@ tempfile = "3"
+ tokio = { version = "1", features = ["fs", "io-util", "rt", "sync", "time"] }
+ tokio-util = { version = "0.7", features = ["io"] }
+ url = "2"
++zstd = "0.14"
+ 
+ [dev-dependencies]
+ mockito = "1"
+-zstd = "0.14"
+ tokio = { version = "1", features = ["macros", "net", "rt-multi-thread"] }
+ 
+ [target.'cfg(unix)'.dependencies]
+diff --git a/crates/mbx-cache-core/src/agent_tests.rs b/crates/mbx-cache-core/src/agent_tests.rs
+index 3ade772dec83ef86257a7dd47840d72e8fd178f6..27cdb95e3007988e48e5c731969241b97ef3cf46 100644
+--- a/crates/mbx-cache-core/src/agent_tests.rs
++++ b/crates/mbx-cache-core/src/agent_tests.rs
+@@ -2914,7 +2914,7 @@ async fn a_store_without_conditional_writes_keeps_a_concurrent_writers_predictio
+         .unwrap();
+     let (_, selector) = CacheAgent::task_manifest_selector(&task).unwrap();
+     let path = format!(
+-        "/cache-bucket/test/v1/action-manifests/blake3/{}/{}",
++        "/cache-bucket/test/v2/action-manifests/blake3/{}/{}",
+         selector.hash, selector.size
+     );
+     let manifest_with = |predictions: Vec<ActionPrediction>| {
+diff --git a/crates/mbx-cache-core/src/remote_s3.rs b/crates/mbx-cache-core/src/remote_s3.rs
+index 97f9b87af090e84a4cf81d9c2167d7b2c42c1723..f88eea6cf845de49de8bf66b6ea98445aca10a26 100644
+--- a/crates/mbx-cache-core/src/remote_s3.rs
++++ b/crates/mbx-cache-core/src/remote_s3.rs
+@@ -23,6 +23,7 @@ use crate::{
+     retry_async,
+ };
+ use eyre::{Result, bail, eyre};
++use futures_util::TryStreamExt;
+ use log::warn;
+ use reqwest::StatusCode;
+ use reqwest::header::{CONTENT_LENGTH, ETAG, IF_MATCH, IF_NONE_MATCH, RETRY_AFTER};
+@@ -31,14 +32,18 @@ use std::path::Path;
+ use std::sync::atomic::{AtomicBool, Ordering};
+ use std::sync::{Arc, Mutex};
+ use std::time::{Duration, Instant, SystemTime};
+-use tokio::io::AsyncWriteExt;
++use tokio::io::{AsyncReadExt, AsyncWriteExt};
+ use url::Url;
+ 
+ /// The object-key layout this client reads and writes.
+ ///
+ /// Independent of the protocol version, which describes a wire format rather
+-/// than a bucket layout, though today they are both 1.
+-const LAYOUT_VERSION: u8 = 1;
++/// than a bucket layout. Layout 2 stores each blob as one zstd frame, so a
++/// client reading layout 1's raw blobs never meets one.
++const LAYOUT_VERSION: u8 = 2;
++/// zstd level for stored blobs: about a quarter of the size of compiler output
++/// at hundreds of MB/s per core, so neither upload nor restore waits on it.
++const BLOB_ZSTD_LEVEL: i32 = 3;
+ /// Object read to prove an endpoint answers, credentials work, and the bucket
+ /// exists. It is never written, so a diagnostic stays read-only.
+ const CONNECTIVITY_PROBE_KEY: &str = "connectivity-probe";
+@@ -498,17 +503,23 @@ impl S3RemoteCache {
+             );
+         }
+         let url = self.object_url(ObjectKind::Blob, digest)?;
++        let limit = compressed_bound(digest.size);
+         retry_async("GET", &url, self.retries, || async {
+             let mut response = self.get(&url).await?;
+-            // Stop reading as soon as the response outgrows the digest it claims
+-            // to satisfy, exactly as the protocol client does.
+-            let mut bytes = Vec::new();
++            // Stop reading as soon as the frame outgrows anything that could
++            // decode to the digest it claims to satisfy.
++            let mut frame = Vec::new();
+             while let Some(chunk) = response.chunk().await? {
+-                if bytes.len() as u64 + chunk.len() as u64 > digest.size {
++                if frame.len() as u64 + chunk.len() as u64 > limit {
+                     bail!("remote cache blob exceeded the size of its digest");
+                 }
+-                bytes.extend_from_slice(&chunk);
++                frame.extend_from_slice(&chunk);
+             }
++            // The capacity is the digest's size, so a frame that inflates past
++            // it fails here instead of allocating what it asks for.
++            let bytes = zstd::bulk::decompress(&frame, digest.size as usize).map_err(|error| {
++                eyre!("remote cache blob is not a zstd frame of its digest's size: {error}")
++            })?;
+             if !digest.matches_bytes(&bytes)? {
+                 bail!("remote cache blob failed digest verification");
+             }
+@@ -530,18 +541,28 @@ impl S3RemoteCache {
+             );
+         }
+         let url = self.object_url(ObjectKind::Blob, digest)?;
++        let limit = compressed_bound(digest.size);
+         let download = retry_async("GET", &url, self.retries, || async {
+-            let mut response = self.get(&url).await?;
++            let response = self.get(&url).await?;
+             fs::create_dir_all(staging_dir)?;
+             let temporary = crate::shared_tempfile_builder().tempfile_in(staging_dir)?;
+             let mut output = tokio::fs::File::from_std(temporary.reopen()?);
+-            let mut written = 0u64;
+-            while let Some(chunk) = response.chunk().await? {
+-                written += chunk.len() as u64;
+-                if written > digest.size {
+-                    bail!("remote cache blob exceeded the size of its digest");
+-                }
+-                output.write_all(&chunk).await?;
++            // Decoded as it arrives, reading no more of the frame than could
++            // decode to the digest and writing one byte past it at most, which
++            // is enough to tell an oversized blob from a complete one.
++            let frame = tokio_util::io::StreamReader::new(
++                response.bytes_stream().map_err(std::io::Error::other),
++            )
++            .take(limit);
++            let mut decoder =
++                std::pin::pin!(async_compression::tokio::bufread::ZstdDecoder::new(frame));
++            let written = tokio::io::copy(&mut decoder.as_mut().take(digest.size + 1), &mut output)
++                .await
++                .map_err(|error| {
++                    eyre!("remote cache blob is not a readable zstd frame: {error}")
++                })?;
++            if written > digest.size {
++                bail!("remote cache blob exceeded the size of its digest");
+             }
+             output.flush().await?;
+             drop(output);
+@@ -636,6 +657,9 @@ impl S3RemoteCache {
+ 
+     pub(crate) async fn put_action_result(&self, result: &RemoteActionResult) -> Result<()> {
+         let url = self.object_url(ObjectKind::ActionResult, &result.action)?;
++        if self.holds(&url).await? {
++            return Ok(());
++        }
+         let body = serde_json::to_vec(result)?;
+         retry_async("PUT", &url, self.retries, || async {
+             // Storing the same record twice is not an error: the key is its
+@@ -781,16 +805,55 @@ impl S3RemoteCache {
+     pub(crate) async fn put_blob(&self, upload: &BlobUpload) -> Result<()> {
+         upload.digest.validate()?;
+         let url = self.object_url(ObjectKind::Blob, &upload.digest)?;
+-        retry_async("PUT", &url, self.retries, || async {
+-            match &upload.source {
+-                BlobSource::Bytes(bytes) => self.put_create(&url, bytes).await.map(drop),
+-                BlobSource::File(file) => self.put_create_file(&url, file.path()).await,
+-                BlobSource::Path(path) => self.put_create_file(&url, path).await,
++        if self.holds(&url).await? {
++            return Ok(());
++        }
++        match &upload.source {
++            BlobSource::Bytes(bytes) => {
++                let frame = zstd::bulk::compress(bytes, BLOB_ZSTD_LEVEL)?;
++                retry_async("PUT", &url, self.retries, || async {
++                    self.put_create(&url, &frame).await.map(drop)
++                })
++                .await
+             }
++            BlobSource::File(file) => self.put_compressed_file(&url, file.path()).await,
++            BlobSource::Path(path) => self.put_compressed_file(&url, path).await,
++        }
++    }
++
++    /// Compress a file into a temporary frame once, then store that frame.
++    ///
++    /// S3 needs the length before the body, so the frame is written out
++    /// rather than compressed as it streams.
++    async fn put_compressed_file(&self, url: &Url, path: &Path) -> Result<()> {
++        let source = path.to_path_buf();
++        let frame = tokio::task::spawn_blocking(move || -> Result<tempfile::NamedTempFile> {
++            let input = fs::File::open(&source)?;
++            let mut frame = tempfile::NamedTempFile::new()?;
++            zstd::stream::copy_encode(input, frame.as_file_mut(), BLOB_ZSTD_LEVEL)?;
++            Ok(frame)
++        })
++        .await??;
++        retry_async("PUT", url, self.retries, || async {
++            self.put_create_file(url, frame.path()).await
+         })
+         .await
+     }
+ 
++    /// Whether the store already holds the object at `url`.
++    ///
++    /// Content-addressed objects never change, so one that exists needs no
++    /// write. On R2 a `HEAD` is a Class B read at a twelfth of the price of
++    /// the Class A `PUT` that the store would refuse with `412`. Anything
++    /// but success, including the `403` a policy without `s3:ListBucket`
++    /// gives for an absent key, leaves the decision to the create-only write.
++    async fn holds(&self, url: &Url) -> Result<bool> {
++        let request = self
++            .signed(reqwest::Method::HEAD, url, &PayloadHash::empty())
++            .await?;
++        Ok(self.send(request).await?.status().is_success())
++    }
++
+     /// Store bytes under a key that is their content address.
+     ///
+     /// Returns whether this request is what created the object; an object that
+@@ -942,6 +1005,14 @@ impl S3RemoteCache {
+ }
+ 
+ /// A concurrent conditional write, which S3 asks callers to retry.
++/// The most bytes zstd can emit for `size` bytes of input, so a download is
++/// cut off once it could no longer decode to its digest.
++fn compressed_bound(size: u64) -> u64 {
++    usize::try_from(size).map_or(u64::MAX, |size| {
++        zstd::zstd_safe::compress_bound(size) as u64
++    })
++}
++
+ fn conditional_request_conflict(url: &Url) -> eyre::Report {
+     eyre::Report::new(TransientRequest::Other("conditional request conflict")).wrap_err(format!(
+         "a concurrent conditional write to {url} conflicted"
+diff --git a/crates/mbx-cache-core/src/remote_s3_tests.rs b/crates/mbx-cache-core/src/remote_s3_tests.rs
+index 544006e5acd689020be16f9007d957770055e18f..ad08cde140177504b3f5eaa4acc3868dd19fd849 100644
+--- a/crates/mbx-cache-core/src/remote_s3_tests.rs
++++ b/crates/mbx-cache-core/src/remote_s3_tests.rs
+@@ -51,7 +51,7 @@ fn test_store_with(
+ /// The key a blob of these bytes lands on, under the test configuration.
+ fn blob_path(digest: &CacheDigest) -> String {
+     format!(
+-        "/cache-bucket/acme/v1/blobs/{}/{}/{}",
++        "/cache-bucket/acme/v2/blobs/{}/{}/{}",
+         digest.algorithm, digest.hash, digest.size
+     )
+ }
+@@ -74,7 +74,7 @@ async fn a_blob_round_trips_through_its_content_addressed_key() {
+             ),
+         )
+         .with_status(200)
+-        .with_body(contents)
++        .with_body(zstd::bulk::compress(contents, BLOB_ZSTD_LEVEL).unwrap())
+         .expect(1)
+         .create_async()
+         .await;
+@@ -98,7 +98,7 @@ async fn a_blob_that_fails_verification_is_refused() {
+     server
+         .mock("GET", blob_path(&digest).as_str())
+         .with_status(200)
+-        .with_body(b"something else!!!!")
++        .with_body(zstd::bulk::compress(b"something else!!!!", BLOB_ZSTD_LEVEL).unwrap())
+         .create_async()
+         .await;
+     let staging = tempfile::tempdir().unwrap();
+@@ -118,7 +118,7 @@ async fn a_blob_larger_than_its_digest_stops_being_read() {
+     server
+         .mock("GET", blob_path(&digest).as_str())
+         .with_status(200)
+-        .with_body(vec![b'x'; 4096])
++        .with_body(zstd::bulk::compress(&[b'x'; 4096], BLOB_ZSTD_LEVEL).unwrap())
+         .create_async()
+         .await;
+     let staging = tempfile::tempdir().unwrap();
+@@ -143,7 +143,7 @@ async fn storing_a_blob_writes_it_create_only() {
+     let request = server
+         .mock("PUT", blob_path(&digest).as_str())
+         .match_header("if-none-match", "*")
+-        .match_body(contents.to_vec())
++        .match_body(zstd::bulk::compress(contents, BLOB_ZSTD_LEVEL).unwrap())
+         .with_status(200)
+         .expect(1)
+         .create_async()
+@@ -160,6 +160,89 @@ async fn storing_a_blob_writes_it_create_only() {
+     request.assert_async().await;
+ }
+ 
++#[tokio::test]
++async fn a_blob_restores_into_memory_from_its_frame() {
++    let mut server = mockito::Server::new_async().await;
++    let contents = b"a small cached record";
++    let digest = CacheDigest::blake3(contents);
++    server
++        .mock("GET", blob_path(&digest).as_str())
++        .with_status(200)
++        .with_body(zstd::bulk::compress(contents, BLOB_ZSTD_LEVEL).unwrap())
++        .create_async()
++        .await;
++
++    let bytes = test_store(&server)
++        .get_blob(&digest, "application/octet-stream")
++        .await
++        .unwrap();
++
++    assert_eq!(bytes, contents);
++}
++
++#[tokio::test]
++async fn a_blob_the_store_already_holds_is_not_written_again() {
++    let mut server = mockito::Server::new_async().await;
++    let contents = b"stored by another job";
++    let digest = CacheDigest::blake3(contents);
++    let lookup = server
++        .mock("HEAD", blob_path(&digest).as_str())
++        .with_status(200)
++        .expect(1)
++        .create_async()
++        .await;
++    let write = server
++        .mock("PUT", blob_path(&digest).as_str())
++        .expect(0)
++        .create_async()
++        .await;
++
++    test_store(&server)
++        .put_blob(&BlobUpload {
++            digest,
++            source: BlobSource::Bytes(contents.to_vec()),
++        })
++        .await
++        .unwrap();
++
++    lookup.assert_async().await;
++    write.assert_async().await;
++}
++
++#[tokio::test]
++async fn an_action_result_the_store_already_holds_is_not_written_again() {
++    let mut server = mockito::Server::new_async().await;
++    let action = CacheDigest::blake3(b"an action");
++    let path = format!(
++        "/cache-bucket/acme/v2/action-results/blake3/{}/{}",
++        action.hash, action.size
++    );
++    let lookup = server
++        .mock("HEAD", path.as_str())
++        .with_status(200)
++        .expect(1)
++        .create_async()
++        .await;
++    let write = server
++        .mock("PUT", path.as_str())
++        .expect(0)
++        .create_async()
++        .await;
++
++    test_store(&server)
++        .put_action_result(&RemoteActionResult {
++            action,
++            metadata: None,
++            output_root: None,
++            version: 1,
++        })
++        .await
++        .unwrap();
++
++    lookup.assert_async().await;
++    write.assert_async().await;
++}
++
+ #[tokio::test]
+ async fn a_blob_the_store_already_holds_is_not_an_error() {
+     let mut server = mockito::Server::new_async().await;
+@@ -222,14 +305,15 @@ async fn a_file_backed_blob_is_streamed_with_its_length() {
+     let mut server = mockito::Server::new_async().await;
+     let contents = vec![b'z'; 128 * 1024];
+     let digest = CacheDigest::blake3(&contents);
++    let frame = zstd::stream::encode_all(contents.as_slice(), BLOB_ZSTD_LEVEL).unwrap();
+     let request = server
+         .mock("PUT", blob_path(&digest).as_str())
+-        .match_header("content-length", contents.len().to_string().as_str())
++        .match_header("content-length", frame.len().to_string().as_str())
+         // A streamed body is not hashed, so the signature covers everything
+         // about the request except bytes TLS and the content address stand
+         // behind.
+         .match_header("x-amz-content-sha256", "UNSIGNED-PAYLOAD")
+-        .match_body(contents.to_vec())
++        .match_body(frame)
+         .with_status(200)
+         .expect(1)
+         .create_async()
+@@ -256,7 +340,7 @@ async fn a_missing_action_result_is_a_miss_rather_than_an_error() {
+         .mock(
+             "GET",
+             format!(
+-                "/cache-bucket/acme/v1/action-results/blake3/{}/{}",
++                "/cache-bucket/acme/v2/action-results/blake3/{}/{}",
+                 action.hash, action.size
+             )
+             .as_str(),
+@@ -284,7 +368,7 @@ async fn an_action_result_naming_another_action_is_refused() {
+         .mock(
+             "GET",
+             format!(
+-                "/cache-bucket/acme/v1/action-results/blake3/{}/{}",
++                "/cache-bucket/acme/v2/action-results/blake3/{}/{}",
+                 action.hash, action.size
+             )
+             .as_str(),
+@@ -317,7 +401,7 @@ async fn an_action_result_naming_another_action_is_refused() {
+ /// The key a task action manifest lands on.
+ fn manifest_path(key: &CacheDigest) -> String {
+     format!(
+-        "/cache-bucket/acme/v1/action-manifests/blake3/{}/{}",
++        "/cache-bucket/acme/v2/action-manifests/blake3/{}/{}",
+         key.hash, key.size
+     )
+ }
+@@ -669,7 +753,7 @@ async fn requiring_conditional_writes_refuses_a_store_without_them() {
+ async fn a_reachable_bucket_passes_the_connection_probe() {
+     let mut server = mockito::Server::new_async().await;
+     let request = server
+-        .mock("GET", "/cache-bucket/acme/v1/connectivity-probe")
++        .mock("GET", "/cache-bucket/acme/v2/connectivity-probe")
+         .with_status(404)
+         .expect(1)
+         .create_async()
+@@ -685,7 +769,7 @@ async fn a_reachable_bucket_passes_the_connection_probe() {
+ #[tokio::test]
+ async fn connection_probe_waits_for_retry_after_before_retrying() {
+     let mut server = mockito::Server::new_async().await;
+-    let path = "/cache-bucket/acme/v1/connectivity-probe";
++    let path = "/cache-bucket/acme/v2/connectivity-probe";
+     let throttled = server
+         .mock("GET", path)
+         .with_status(503)
+@@ -735,7 +819,7 @@ fn retry_after_accepts_http_dates_and_ignores_invalid_values() {
+ async fn rejected_credentials_are_named_in_the_connection_probe() {
+     let mut server = mockito::Server::new_async().await;
+     server
+-        .mock("GET", "/cache-bucket/acme/v1/connectivity-probe")
++        .mock("GET", "/cache-bucket/acme/v2/connectivity-probe")
+         .with_status(403)
+         .with_body(s3_error_body("SignatureDoesNotMatch"))
+         .create_async()
+@@ -753,7 +837,7 @@ async fn a_least_privilege_policy_still_passes_the_connection_probe() {
+     // reporting it absent -- and the probe key is never written. A working
+     // configuration must not be reported as broken credentials.
+     server
+-        .mock("GET", "/cache-bucket/acme/v1/connectivity-probe")
++        .mock("GET", "/cache-bucket/acme/v2/connectivity-probe")
+         .with_status(403)
+         .with_body(s3_error_body("AccessDenied"))
+         .create_async()
+@@ -767,7 +851,7 @@ async fn a_refused_read_is_a_miss_rather_than_a_failed_build() {
+     let mut server = mockito::Server::new_async().await;
+     let action = CacheDigest::blake3(b"an action");
+     let path = format!(
+-        "/cache-bucket/acme/v1/action-results/blake3/{}/{}",
++        "/cache-bucket/acme/v2/action-results/blake3/{}/{}",
+         action.hash, action.size
+     );
+     server
+@@ -793,7 +877,7 @@ async fn credentials_s3_itself_rejected_are_not_mistaken_for_a_miss() {
+     let mut server = mockito::Server::new_async().await;
+     let action = CacheDigest::blake3(b"an action");
+     let path = format!(
+-        "/cache-bucket/acme/v1/action-results/blake3/{}/{}",
++        "/cache-bucket/acme/v2/action-results/blake3/{}/{}",
+         action.hash, action.size
+     );
+     server
+@@ -817,7 +901,7 @@ async fn credentials_s3_itself_rejected_are_not_mistaken_for_a_miss() {
+ async fn a_bucket_in_another_region_says_which_one() {
+     let mut server = mockito::Server::new_async().await;
+     server
+-        .mock("GET", "/cache-bucket/acme/v1/connectivity-probe")
++        .mock("GET", "/cache-bucket/acme/v2/connectivity-probe")
+         .with_status(301)
+         .with_header("x-amz-bucket-region", "eu-west-1")
+         .create_async()
+@@ -832,7 +916,7 @@ async fn a_bucket_in_another_region_says_which_one() {
+ async fn temporary_credentials_send_their_session_token() {
+     let mut server = mockito::Server::new_async().await;
+     let request = server
+-        .mock("GET", "/cache-bucket/acme/v1/connectivity-probe")
++        .mock("GET", "/cache-bucket/acme/v2/connectivity-probe")
+         .match_header("x-amz-security-token", "session-token")
+         .with_status(200)
+         .expect(1)
+@@ -980,7 +1064,7 @@ fn keys_are_laid_out_under_the_prefix_namespace_and_layout_version() {
+             .unwrap()
+             .path()
+             .ends_with(&format!(
+-                "/cache-bucket/teams/backend/acme/v1/blobs/blake3/{}/7",
++                "/cache-bucket/teams/backend/acme/v2/blobs/blake3/{}/7",
+                 digest.hash
+             ))
+     );
+@@ -1143,7 +1227,7 @@ async fn lapsed_instance_role_credentials_are_renewed_before_signing() {
+     let (metadata, lookup) = metadata_service().await;
+     let mut server = mockito::Server::new_async().await;
+     let request = server
+-        .mock("GET", "/cache-bucket/acme/v1/connectivity-probe")
++        .mock("GET", "/cache-bucket/acme/v2/connectivity-probe")
+         .match_header("authorization", signed_with("ASIARENEWED"))
+         .match_header("x-amz-security-token", "renewed-token")
+         .with_status(200)
+@@ -1171,7 +1255,7 @@ async fn credentials_inside_the_renewal_margin_are_renewed_in_the_background() {
+     let (metadata, lookup) = metadata_service().await;
+     let mut server = mockito::Server::new_async().await;
+     let request = server
+-        .mock("GET", "/cache-bucket/acme/v1/connectivity-probe")
++        .mock("GET", "/cache-bucket/acme/v2/connectivity-probe")
+         .match_header("authorization", signed_with("AKIDEXAMPLE"))
+         .with_status(200)
+         .expect(1)
+@@ -1203,7 +1287,7 @@ async fn a_metadata_service_that_hangs_does_not_stall_requests() {
+     });
+     let mut server = mockito::Server::new_async().await;
+     let request = server
+-        .mock("GET", "/cache-bucket/acme/v1/connectivity-probe")
++        .mock("GET", "/cache-bucket/acme/v2/connectivity-probe")
+         .match_header("authorization", signed_with("AKIDEXAMPLE"))
+         .with_status(200)
+         .expect(3)
+@@ -1235,7 +1319,7 @@ async fn credentials_with_time_left_are_not_renewed() {
+         .await;
+     let mut server = mockito::Server::new_async().await;
+     let request = server
+-        .mock("GET", "/cache-bucket/acme/v1/connectivity-probe")
++        .mock("GET", "/cache-bucket/acme/v2/connectivity-probe")
+         .match_header("authorization", signed_with("AKIDEXAMPLE"))
+         .with_status(200)
+         .expect(1)
+@@ -1264,7 +1348,7 @@ async fn a_failed_renewal_keeps_the_current_credentials_and_backs_off() {
+         .await;
+     let mut server = mockito::Server::new_async().await;
+     let request = server
+-        .mock("GET", "/cache-bucket/acme/v1/connectivity-probe")
++        .mock("GET", "/cache-bucket/acme/v2/connectivity-probe")
+         .match_header("authorization", signed_with("AKIDEXAMPLE"))
+         .with_status(200)
+         .expect(4)
+@@ -1298,7 +1382,7 @@ async fn a_failed_renewal_keeps_the_current_credentials_and_backs_off() {
+ async fn rejected_credentials_name_where_they_came_from() {
+     let mut server = mockito::Server::new_async().await;
+     server
+-        .mock("GET", "/cache-bucket/acme/v1/connectivity-probe")
++        .mock("GET", "/cache-bucket/acme/v2/connectivity-probe")
+         .with_status(403)
+         .with_body(s3_error_body("InvalidAccessKeyId"))
+         .create_async()
+@@ -1333,7 +1417,7 @@ async fn bad_request_token_errors_are_rejected_with_environment_hint() {
+     for code in ["ExpiredToken", "TokenRefreshRequired", "InvalidToken"] {
+         let mut server = mockito::Server::new_async().await;
+         server
+-            .mock("GET", "/cache-bucket/acme/v1/connectivity-probe")
++            .mock("GET", "/cache-bucket/acme/v2/connectivity-probe")
+             .with_status(400)
+             .with_body(s3_error_body(code))
+             .create_async()
+@@ -1352,7 +1436,7 @@ async fn bad_request_token_errors_are_rejected_with_environment_hint() {
+ async fn unrelated_bad_request_fails_the_connection_probe_without_a_credential_hint() {
+     let mut server = mockito::Server::new_async().await;
+     server
+-        .mock("GET", "/cache-bucket/acme/v1/connectivity-probe")
++        .mock("GET", "/cache-bucket/acme/v2/connectivity-probe")
+         .with_status(400)
+         .with_body(s3_error_body("InvalidRequest"))
+         .create_async()
+@@ -1376,7 +1460,7 @@ async fn expired_role_credentials_name_renewal_and_clocks_not_permissions() {
+     for status in [400, 403] {
+         let mut server = mockito::Server::new_async().await;
+         server
+-            .mock("GET", "/cache-bucket/acme/v1/connectivity-probe")
++            .mock("GET", "/cache-bucket/acme/v2/connectivity-probe")
+             .with_status(status)
+             .with_body(s3_error_body("ExpiredToken"))
+             .create_async()
+@@ -1584,7 +1668,7 @@ async fn a_store_that_answers_with_misses_and_errors_stays_reachable() {
+     let failing = CacheDigest::blake3(b"a server error");
+     let path = |action: &CacheDigest| {
+         format!(
+-            "/cache-bucket/acme/v1/action-results/blake3/{}/{}",
++            "/cache-bucket/acme/v2/action-results/blake3/{}/{}",
+             action.hash, action.size
+         )
+     };
+diff --git a/docs/remote-cache.md b/docs/remote-cache.md
+index d53e5628b3888fbff239abd1b13dbd73ba1ef3d2..7b6e63e2d171c41c967e92a423bede8e733a0485 100644
+--- a/docs/remote-cache.md
++++ b/docs/remote-cache.md
+@@ -181,7 +181,16 @@ A bucket also does not coordinate in-flight compilations, answer batched
+ lookups, stream blob packs, or negotiate compression. mbx asks for none of
+ them against S3 and falls back to per-object requests, the same requests it
+ makes against a server without the extensions. Expect more requests for the
+-same build, and no compression on the wire.
++same build.
++
++mbx stores each blob in a bucket as one zstd frame, under key layout `v2`,
++and decompresses it as it downloads. Compiler output shrinks to about a
++quarter, so storage and transfer shrink with it. Before writing a blob or an
++action result, mbx asks for it with a `HEAD`, and skips the write when the
++object is already there. A refused create-only `PUT` costs as much as a
++stored one, and on R2 a `HEAD` costs a twelfth of that. Clients that read
++layout `v1` do not see layout `v2` objects, so every machine sharing a bucket
++must run a release with the same layout.
+ 
+ The action manifest lists the compilations mbx
+ [predicts](/how-it-works#prediction-and-dep-info) for a workspace's
