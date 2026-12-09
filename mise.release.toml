@@ -1,0 +1,4 @@
+# Loaded when MISE_ENV contains release, in the fork release workflow.
+
+[tools]
+"packslip:victor-software-house/verctl" = "0.10.0-rc.7"
