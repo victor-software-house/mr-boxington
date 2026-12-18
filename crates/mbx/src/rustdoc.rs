@@ -1237,7 +1237,14 @@ fn finalize(rustdoc: &OsStr, invocation: &Invocation) -> Result<()> {
             "-o".into(),
             invocation.output.clone().into(),
         ];
-        arguments.extend(finalize_arguments(&invocation.arguments));
+        let finalize_args = finalize_arguments(&invocation.arguments);
+        if !has_edition_argument(&finalize_args) {
+            // Nightly rustdoc warns when `--edition` is omitted, even on
+            // `--merge=finalize`. Match its default explicitly when the crate
+            // invocation itself did not pass one.
+            arguments.push("--edition=2015".into());
+        }
+        arguments.extend(finalize_args);
         for part in parts {
             arguments.extend(["--include-parts-dir".into(), part.into()]);
         }
@@ -1321,6 +1328,7 @@ fn prepare_command(command: &mut Command) {
 
 fn finalize_arguments(arguments: &[OsString]) -> Vec<OsString> {
     const WITH_VALUE: &[&str] = &[
+        "--edition",
         "--resource-suffix",
         "--static-root-path",
         "--extend-css",
@@ -1352,6 +1360,13 @@ fn finalize_arguments(arguments: &[OsString]) -> Vec<OsString> {
         index += 1;
     }
     selected
+}
+
+fn has_edition_argument(arguments: &[OsString]) -> bool {
+    arguments.iter().any(|arg| {
+        let text = arg.to_string_lossy();
+        text == "--edition" || text.starts_with("--edition=")
+    })
 }
 
 #[cfg(test)]
@@ -1916,5 +1931,48 @@ mod tests {
                 OsString::from("theme.css"),
             ]
         );
+    }
+
+    #[test]
+    fn finalize_preserves_edition_in_both_forms() {
+        let separate = vec![
+            "--crate-name".into(),
+            "widget".into(),
+            "--edition".into(),
+            "2024".into(),
+            "src/lib.rs".into(),
+        ];
+        assert_eq!(
+            finalize_arguments(&separate),
+            vec![OsString::from("--edition"), OsString::from("2024")]
+        );
+
+        let attached = vec![
+            "--crate-name".into(),
+            "widget".into(),
+            "--edition=2024".into(),
+            "src/lib.rs".into(),
+        ];
+        assert_eq!(
+            finalize_arguments(&attached),
+            vec![OsString::from("--edition=2024")]
+        );
+    }
+
+    #[test]
+    fn has_edition_argument_detects_both_forms_and_absence() {
+        assert!(has_edition_argument(&finalize_arguments(&[
+            "--edition".into(),
+            "2024".into(),
+        ])));
+        assert!(has_edition_argument(&finalize_arguments(&[
+            "--edition=2024".into(),
+        ])));
+        assert!(!has_edition_argument(&finalize_arguments(&[
+            "--resource-suffix=abc".into(),
+        ])));
+        assert!(!has_edition_argument(&finalize_arguments(&[
+            "--edition".into(),
+        ])));
     }
 }
