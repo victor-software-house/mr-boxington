@@ -54,6 +54,14 @@ compilers can be wrapped; see the
 [C and C++ limits](/limits#c-and-c-caching-covers-the-host-compiles-mbx-drives).
 `MBX_CC=0` turns this caching off.
 
+Cargo reruns a build script when a variable it watches changes, and the `cc`
+and `cmake` crates watch these. On Linux and macOS the paths mbx puts in them
+are therefore the same for every mbx installation sharing a shim directory: a
+small script under `<shims_dir>/stable` runs the shim of the mbx running the
+build. Updating mbx, which a version manager or the GitHub Action installs at a
+new path, does not rerun those build scripts. On Windows the paths still
+change with each mbx binary.
+
 The C shim requests a private dependency list and keys the compilation on the
 files it names. A cold call may need to compile before that list is known; the
 stored result and [prediction](#prediction-and-dep-info) can serve later builds.
@@ -299,10 +307,18 @@ cache. Compilations that keep private incremental state, through
 [learned](/incremental#learned-incremental-reuse) or
 [eager incremental reuse](/incremental#eager-incremental-reuse), are never
 published either, but the build summary counts them as `incremental`, not as
-bypasses. Under the
+bypasses. A local build's
+[first compilation of a workspace crate](/incremental#state-from-the-first-build)
+is published, without its state. Under the
 [`shared_incremental` setting](/incremental#carry-state-in-the-cache), on by
 default in CI, mbx stores them with the state they were compiled with, under
 keys that results compiled without it never share.
+
+A proc macro's dependents are keyed by the compilation that produced it, not
+by the bytes of its library, because two links of the same macro need not be
+identical. mbx leaves a `.mbx-action` file beside each proc macro it builds or
+restores, except one compiled with private incremental state. A library without
+one, or one rebuilt since without mbx, is keyed by its bytes.
 
 A compilation that links nothing is cached whatever its crate type:
 `cargo check` and `cargo clippy` compile every binary and test target that

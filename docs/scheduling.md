@@ -241,6 +241,25 @@ other builds or containers start, which can rarely delay the waiting request
 after a pass. Cancelling a waiter or killing its process releases its queue
 position.
 
+Several builds at once can queue hundreds of requests, most of them for work
+that takes tens of milliseconds, such as the C files a build script compiles.
+A queued request does not ask again on a fixed timer. The few at the front of
+the queue notice a released permit within a few milliseconds. A request further
+back sleeps until the queue has moved to within eight places of it. It asks
+again sooner when a request just ahead of it is admitted out of turn, and when
+a permit is released while it fits and the oldest request ahead of it does
+not; in a long queue each release prompts only about eight such requests.
+Failing those it asks again on a timer that grows with the queue: 25 ms with
+six requests queued, a quarter of a second with 64, a second with 250, and
+eight seconds at most. Each wait is stretched by up to half, so that requests
+do not all ask at once, which makes the longest twelve seconds. That is how
+long it can take a request far back to notice that the requests ahead of it
+now wait on their own build or container limit. A compilation that a
+[build server](/build-servers) could take asks again every two seconds at
+least, however long the queue, because it is offered to the servers only when
+it asks. A killed request far back in the queue can stay in the activity
+snapshot until the queue reaches it.
+
 Cache hits do not need compiler permits. If a process dies, the kernel
 releases its permits. For the weighting and recovery details, see
 [Machine-wide scheduling](/how-it-works#machine-wide-scheduling).
@@ -374,6 +393,14 @@ scheduling is disabled. Use `--priority low` for background work that
 should yield at admission time to waiting normal-priority builds; an admitted
 reservation, like an admitted compiler, is never preempted.
 
+A build *beside* a reservation in the same container or cgroup shares that
+container's CPU ceiling with it. When the build is pinned to some CPUs, as
+under `taskset`, a reservation counts against it only for the cores that do not
+fit on the others, because a reservation names a number of cores and not which
+ones. A compilation that reservations in its cgroup have kept out of that
+ceiling for 10 seconds prints a warning. To cover a build with a reservation instead, run it as
+the reservation's command.
+
 ## Schedule test binaries
 
 By default, permits cover compilers only. When several test commands reach
@@ -413,9 +440,10 @@ for one core and, when memory scheduling is on, two default memory shares.
 On Linux, a running test gives back cores it is not using. Every second, mbx
 measures the CPU time of the test binary and every process it starts. It
 charges the test's permit for the most cores the test kept busy in any second
-of the last five, at least one, and the cores it gives up go to other builds
-and tests. When the test needs more again, its charge rises at once, up to
-what it was admitted for. The charge is bookkeeping, not a limit, so a test is
+of the last five, and the cores it gives up go to other builds and tests. A
+test that keeps no core busy, such as one waiting on a lock another test
+holds, is charged none. When the test needs more again, its charge rises at
+once, up to what it was admitted for. The charge is bookkeeping, not a limit, so a test is
 never slowed down. When it takes cores back that another build was admitted
 into, the machine is briefly busier than the pool allows. If mbx stops
 updating a lower charge, for example because it can no longer write it, the
@@ -448,20 +476,40 @@ together.
 `cargo nextest run` waits for capacity once, before its first test. nextest
 lists every test binary before it runs any test and does not time the listing,
 so mbx holds the run's cores there: the number of tests nextest runs at once
-(`--test-threads`, `-j`, or `NEXTEST_TEST_THREADS`; otherwise one per CPU)
 times the cores a test in the run's first binary has used, never more than the
 pool. The tests then draw from that reservation, not from the machine, so a
 busy host never counts toward `slow-timeout` or `terminate-after`. If the pool
 is busy, mbx says on stderr that the run is waiting and names what holds the
-pool. On Linux, the reservation follows what the run's tests hold and wait
+pool.
+
+mbx reads that number where nextest does: `--test-threads` or `-j`, then
+`NEXTEST_TEST_THREADS`, then `test-threads` in the selected profile of
+`.config/nextest.toml` (or `--config-file`) and any `--tool-config-file`,
+following `inherits`. With none of those it is one per CPU, and with
+`--no-capture` it is one. For example, this holds cores for four tests, not
+for the whole machine:
+
+```toml
+# .config/nextest.toml
+[profile.default]
+test-threads = 4
+```
+
+On Linux, the reservation follows what the run's tests hold and wait
 for. Once fewer tests are left than nextest runs at once, the cores the
-finished ones held go back to the machine after five seconds. They are not
-given back before the first test starts. When the reservation is
-smaller than the run's demand, because the pool is smaller than
+finished ones held go back to the machine after five seconds. Tests that keep
+no core busy, for example while they wait on a shared artifact another test
+builds, give their cores back too, about ten seconds after they go idle: five
+for each test's charge to fall, and five more for the run's. A build outside
+the run that holds a lock that artifact's build needs can then get the cores
+to finish. No cores are given back before the first test starts. When the
+reservation is smaller than the run's demand, because the pool is smaller than
 `--test-threads` times a test's cores, tests wait for one another's cores and
 that wait does count. Lower `--test-threads` to match. The reservation is
-released when the run ends, so another run can start only after it. Tests are
-still measured, and their history sizes later runs.
+released when the run ends, but its cores can go back sooner, so with
+`scheduler.memory = "none"` another run can start while this one is still
+running. With memory scheduling on, the reservation keeps its memory until the
+run ends. Tests are still measured, and their history sizes later runs.
 
 Inside `mbx reserve`, or anywhere `MBX_SCHED_DISABLE` is set, `cargo nextest
 run` takes no reservation of its own: the enclosing lease already pays for its

@@ -325,7 +325,8 @@ mbx settings set target.seed false
 
 mbx records which checkout each managed target belongs to. By default, automatic
 collection is due an hour after the last completed sweep and starts after a
-build. It normally runs in the background after the build has returned, so walking every managed
+build. It is due sooner [when the cache grows quickly](#when-the-cache-grows-quickly)
+or [the disk runs low](#when-the-disk-runs-low). It normally runs in the background after the build has returned, so walking every managed
 target never holds up the build that came due. The next build reports what it
 removed. If mbx cannot start the background collector, the build collects in
 the foreground instead.
@@ -334,10 +335,12 @@ The automatic collection interval starts when a sweep finishes. If a sandbox
 kills the background collector when its build exits, the next build can retry
 immediately. A collector that panics still counts as a finished sweep, so the
 next one waits the usual interval: `gc.interval`, or at most five minutes while
+[the cache grows quickly](#when-the-cache-grows-quickly) or
 [the disk runs low](#when-the-disk-runs-low).
 
 Set `gc.interval` to change how often collection runs. To turn automatic
 collection off, including the collection described in
+[When the cache grows quickly](#when-the-cache-grows-quickly) and
 [When the disk runs low](#when-the-disk-runs-low), set `gc.auto = false`
 (`MBX_GC_AUTO=0`). `mbx gc` still collects when you run it.
 
@@ -606,13 +609,53 @@ mbx settings set target.evict_first .claude/worktrees,scratch
 export MBX_TARGET_EVICT_FIRST=.claude/worktrees,scratch
 ```
 
+### When the cache grows quickly
+
+Several builds at once can write far more than the budgets allow inside one
+`gc.interval`: a dozen agents building at the same time can add tens of
+gigabytes of targets, incremental state, and store objects in a few minutes.
+`gc.max_growth_size` bounds that. Each automatic sweep, and each `mbx gc`,
+records how much free space the cache disk has when it finishes, and the same
+for a custom `target.root` volume. Once those disks have lost more than
+`gc.max_growth_size` since then, the next sweep waits at most five minutes
+after the last one instead of `gc.interval`. As on a short disk, it does not
+wait for a build to finish: a compilation that misses the cache checks when it
+is done and starts collection in the background.
+
+The default is 10% of `gc.max_size`, and at least 5 GiB. A machine that writes
+less than that between sweeps is collected once per `gc.interval`, as before.
+
+```toml
+[gc]
+max_growth_size = "20GiB"  # or "none" to sweep by gc.interval alone
+```
+
+This sweep collects to the usual budgets and stops there. Collecting past
+them is only for [a disk that runs low](#when-the-disk-runs-low).
+
+The measure is the disks' free space, because nothing else tracks what builds
+write without walking the cache. That has three consequences:
+
+- Anything else written to those disks counts too. A large download can bring
+  a sweep forward that then finds nothing to collect, at most once per
+  `gc.max_growth_size` written and once every five minutes.
+- Space freed since the last collection, by you or by another program, hides
+  the same amount of growth until the next sweep records the disk again.
+  `gc.interval` and `gc.min_free_size` still apply.
+- Restored outputs that share their bytes with the store through reflinks or
+  hard links take no space, so they are not counted, although they count toward
+  the logical budgets.
+
 ### When the disk runs low
 
 The [budgets](#budgets-scale-with-the-disk) are shares of the disk's size, so
 they do not shrink when something else fills the disk. `gc.min_free_size` sets
 how much free space mbx tries to keep: by default 10% of the disk, from 5 GiB
-to 50 GiB. The cache disk and a custom `target.root` volume are each measured
-against their own size.
+to 50 GiB. A disk smaller than 20 GiB, such as a small cache volume or a tmpfs,
+keeps a quarter of its size free instead, because it may never have 5 GiB to
+spare: a 4 GiB volume keeps 1 GiB. A size you set yourself is used as written,
+and one larger than the disk leaves that disk permanently short. The cache disk
+and a custom `target.root` volume are each measured against their own size.
 
 While a disk has less free space than that, collection runs as often as every
 five minutes instead of once per `gc.interval`. It does not wait for a build to
@@ -633,9 +676,48 @@ Running commands' state and explicitly kept targets stay. A program started
 directly from `target/` without mbx does not keep its target directory here.
 The shared action
 store can go below `gc.max_size` when the cache disk is short, because keeping the build machine usable takes
-precedence over retaining every shared result. If collection cannot free
-enough, mbx logs a warning and leaves the rest to you. The next build reports
-what was removed and why:
+precedence over retaining every shared result.
+
+One kind of shared result also stays: what a CI job is about to save. A job
+that sets an [export group](/github-action#closure-bundles-for-action-transports)
+exports its results in its post step, and evicting them first would discard
+the build it just ran and fail the export with `action result is missing`.
+So on a short disk:
+
+- While a build holds the export-group lease, no shared cache object is
+  evicted. The build names its results only when it finishes, so until then
+  collection cannot tell them from the rest.
+- Afterwards, the results that build recorded stay until the group is
+  exported, for up to six hours, the longest a GitHub-hosted job can run.
+  After that they are evicted like any other result, so a job cancelled before
+  its export does not hold the disk for good.
+
+A sweep that could not free the shortfall for either reason says so:
+
+```text
+mbx[gc]: kept 5120 shared cache objects (3.2 GiB logical) that export groups recorded in the last 6 hours and have not exported yet
+```
+
+If collection cannot check the lease, it keeps the shared objects and reports
+that the lease could not be checked. It also keeps them, and says so, when a
+result a group recorded is present but cannot be read, as can happen on
+Windows while another build is rewriting it; the next sweep tries again.
+A build that cannot acquire its lease
+warns and continues, but its results are not recorded for grouped export.
+On Unix, the filesystem must support locking the export-lock file with the
+store users' permissions. For example, on NFS where exclusive locks need
+write access, give shared-store users write access to the lock at
+`build-receipts/v1/locks/export-runs.lock` beneath the store.
+On Windows, mbx prepares the lock when starting a cached build or importing
+objects. An existing store already out of space and missing the lock may need
+a small amount of space freed before low-disk collection can safely resume.
+
+The store's own `gc.max_size` budget is separate: a store over that budget
+still evicts these results, after everything else. Builds with no export
+group, which is every build outside such a CI job, are not affected.
+
+If collection cannot free enough, mbx logs a warning and leaves the rest to
+you. The next build reports what was removed and why:
 
 ```text
 mbx[gc]: 3.1 GiB free on the disk holding /home/me/.cache/mbx, under the 25.0 GiB minimum; collecting private state and managed targets past their budgets, then shared cache objects if the cache disk is short
@@ -698,8 +780,8 @@ min_free_size = "20GiB"
 ```
 
 `"none"` turns off `target.max_size`, `target.max_age`,
-`target.max_executable_builds`, `gc.incremental_max_size`, `gc.incremental_max_age`, `gc.max_total_size`, or
-`gc.min_free_size`. Invalid sizes and durations are errors, so a typo cannot
+`target.max_executable_builds`, `gc.incremental_max_size`, `gc.incremental_max_age`, `gc.max_total_size`,
+`gc.max_growth_size`, or `gc.min_free_size`. Invalid sizes and durations are errors, so a typo cannot
 disable collection. `gc.max_size` does not accept `"none"`; the action store
 is always bounded. To stop creating managed targets, see
 [Disable managed targets](#disable-managed-targets).
@@ -795,6 +877,11 @@ Ordinary directories are cleaned by the same sweeps as everything else:
 
 - The automatic sweep that starts after a build once `gc.interval` (one hour
   by default) has passed since the last one. See [Collection](#collection).
+- The same sweep, as often as every five minutes, once the disk holding the
+  cache directory or the managed target root has lost more than
+  `gc.max_growth_size` of free space since the last collection. A disk that
+  holds only an ordinary target directory is not measured. See
+  [When the cache grows quickly](#when-the-cache-grows-quickly).
 - A low-disk sweep, as often as every five minutes while the disk holding the
   cache directory or the managed target root has less than `gc.min_free_size`
   free. An ordinary directory is given no extra to give up: it loses only what

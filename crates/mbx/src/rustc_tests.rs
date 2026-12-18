@@ -2063,6 +2063,16 @@ fn object_cleanup_reads_the_unit_from_a_response_file() {
 }
 
 #[test]
+fn a_proc_macro_is_recognized_through_a_response_file() {
+    let directory = tempfile::tempdir().unwrap();
+    let argfile = directory.path().join("rustc.args");
+    std::fs::write(&argfile, "--crate-type\nproc-macro\n").unwrap();
+    let arguments: Vec<OsString> = vec![format!("@{}", argfile.display()).into()];
+
+    assert!(compiles_a_proc_macro(&arguments, "macros"));
+}
+
+#[test]
 fn only_a_vanished_compiler_input_is_a_quiet_prediction_miss() {
     let directory = tempfile::tempdir().unwrap();
     let present = directory.path().join("present.rs");
@@ -2542,6 +2552,11 @@ fn only_outputs_nobody_addresses_may_be_restored_by_link() {
     for kind in [None, Some("bin"), Some("lib")] {
         assert!(!output_may_be_linked(kind, &outputs, program), "{kind:?}");
     }
+    // An object is read by path, and rustc may write one of its name again.
+    let object = Path::new("/target/debug/deps/demo.1.rcgu.o");
+    for kind in [Some("test"), Some("build-script"), Some("lib"), None] {
+        assert!(!output_may_be_linked(kind, &outputs, object), "{kind:?}");
+    }
 }
 
 #[test]
@@ -2588,53 +2603,90 @@ fn unconsulted_reasons_follow_wrapper_precedence() {
 
 #[test]
 fn eager_units_look_up_first_only_when_sharing_state() {
-    // verify, private inputs, eager, shared state, engaged, learned record,
-    // dep-info
+    // verify, private inputs, eager, shared state, baseline, engaged, learned
+    // record, dep-info
     let decide = lookup_before_private_state;
     // Eager mode as released: never looked up, whatever else holds.
     assert_eq!(
-        decide(false, false, true, false, true, false, false),
+        decide(false, false, true, false, false, true, false, false),
         LookupFirst::No
     );
     assert_eq!(
-        decide(false, false, true, false, true, true, true),
+        decide(false, false, true, false, false, true, true, true),
         LookupFirst::No
     );
     // Shared state looks an eager unit up even with no dep-info, as on a
     // fresh runner whose target directory is empty.
     assert_eq!(
-        decide(false, false, true, true, true, false, false),
+        decide(false, false, true, true, false, true, false, false),
         LookupFirst::EagerPublish
     );
     // A unit that consumes a private artifact stays private, and verification
     // and units without state are never set aside.
     assert_eq!(
-        decide(false, true, true, true, true, false, true),
+        decide(false, true, true, true, false, true, false, true),
         LookupFirst::No
     );
     assert_eq!(
-        decide(true, false, true, true, true, false, true),
+        decide(true, false, true, true, false, true, false, true),
         LookupFirst::No
     );
     assert_eq!(
-        decide(false, false, true, true, false, false, true),
+        decide(false, false, true, true, false, false, false, true),
         LookupFirst::No
     );
     // Learned mode is unchanged by shared state.
     for shared in [false, true] {
         assert_eq!(
-            decide(false, false, false, shared, true, true, true),
+            decide(false, false, false, shared, false, true, true, true),
             LookupFirst::Learned
         );
         assert_eq!(
-            decide(false, false, false, shared, true, true, false),
+            decide(false, false, false, shared, false, true, true, false),
             LookupFirst::No
         );
         assert_eq!(
-            decide(false, false, false, shared, true, false, true),
+            decide(false, false, false, shared, false, true, false, true),
             LookupFirst::No
         );
     }
+}
+
+#[test]
+fn a_baseline_is_looked_up_first_and_never_displaces_eager_or_private_units() {
+    // verify, private inputs, eager, shared state, baseline, engaged, learned
+    // record, dep-info
+    let decide = lookup_before_private_state;
+    // With or without a record or dep-info: a first build has neither.
+    for (record, dep_info) in [(false, false), (true, true), (true, false)] {
+        assert_eq!(
+            decide(false, false, false, false, true, true, record, dep_info),
+            LookupFirst::Baseline
+        );
+    }
+    // Eager and shared builds keep their own decision.
+    assert_eq!(
+        decide(false, false, true, false, true, true, false, false),
+        LookupFirst::No
+    );
+    assert_eq!(
+        decide(false, false, true, true, true, true, false, false),
+        LookupFirst::EagerPublish
+    );
+    // A consumer of a private artifact, a verifying build and a unit with
+    // nowhere to keep state are never stored as a baseline.
+    assert_eq!(
+        decide(false, true, false, false, true, true, false, true),
+        LookupFirst::No
+    );
+    assert_eq!(
+        decide(true, false, false, false, true, true, false, true),
+        LookupFirst::No
+    );
+    assert_eq!(
+        decide(false, false, false, false, true, false, false, true),
+        LookupFirst::No
+    );
 }
 
 #[test]

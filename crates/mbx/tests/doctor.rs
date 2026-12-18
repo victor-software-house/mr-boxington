@@ -11,7 +11,7 @@ fn doctor_json_distinguishes_s3_throttling_from_other_failures() {
         (403, "InvalidAccessKeyId", false),
     ] {
         let probe = server
-            .mock("GET", "/cache-bucket/acme/v1/connectivity-probe")
+            .mock("GET", "/cache-bucket/acme/v2/connectivity-probe")
             .with_status(status)
             .with_body(format!("<Error><Code>{code}</Code></Error>"))
             .expect(1)

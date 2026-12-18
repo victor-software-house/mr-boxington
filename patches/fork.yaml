@@ -13,11 +13,11 @@ upstream:
 base:
   target:
     type: tag
-    selector: refs/tags/v2.0.1
-    commit: 8e451a44297f6436d4c8c016f803b81696e2bf4a
-    tag_object: 0e837b24528671136b4ab99cc21f79ea197ccff3
-  canonical: 8e451a44297f6436d4c8c016f803b81696e2bf4a
-  stack: 8e451a44297f6436d4c8c016f803b81696e2bf4a
+    selector: refs/tags/v2.2.0
+    commit: 94ebb2cf018460b98df66f6abf116681fa3793a4
+    tag_object: 33e3e0f394a0f8a1483abb20a613ef42c339f2e1
+  canonical: 94ebb2cf018460b98df66f6abf116681fa3793a4
+  stack: 94ebb2cf018460b98df66f6abf116681fa3793a4
 documents:
   ledger: PATCHES.md
   exports: patches/downstream
@@ -37,10 +37,21 @@ patches:
     scope:
       - crates/mbx-cache-core/src/remote_s3.rs
       - crates/mbx-cache-core/src/remote_s3_tests.rs
+      - crates/mbx-cache-core/src/upload_timer.rs
       - crates/mbx-cache-core/src/agent_tests.rs
       - crates/mbx-cache-core/Cargo.toml
+      - crates/mbx/tests/doctor.rs
       - Cargo.lock
       - docs/remote-cache.md
+  - name: rustdoc-finalize-edition
+    layer: source
+    purpose: >-
+      Forward --edition on rustdoc --merge=finalize (defaulting to 2015 when absent)
+      so nightly rustdoc does not warn once per documented crate.
+    upstream_status: not-submitted
+    drop_when: Upstream mbx forwards --edition on rustdoc --merge=finalize.
+    scope:
+      - crates/mbx/src/rustdoc.rs
   - name: fork-tooling
     layer: tooling
     purpose: >-

@@ -104,10 +104,12 @@ are the bulk of a cold build.
 
 By default mbx forces `CARGO_INCREMENTAL=0`, except when it
 [defers to another `RUSTC_WRAPPER`](/incremental#cargo-incremental-mode). Instead, it gives a workspace crate
-its own learned incremental state from its first source edit, and any other
-crate after three consecutive misses with changed sources; see
-[learned incremental reuse](/incremental#learned-incremental-reuse). Those
-compilations are never published to the shared cache. See
+its own learned incremental state, and any other crate after three consecutive
+misses with changed sources; see
+[learned incremental reuse](/incremental#learned-incremental-reuse). A local
+build's first compilation of a workspace crate is published without its
+state; compilations of an edited crate are never published to the shared
+cache. See
 [Cargo incremental mode](/incremental#cargo-incremental-mode) for the trade-off
 `MBX_INCREMENTAL=1` makes.
 
@@ -224,6 +226,9 @@ they enter the key as text:
   `noexecstack`, `norelro`, `now`, `origin`, or `relro`. Each sets a flag in
   the output and reads nothing. Node-API addons built with napi-build pass
   `-z nodelete` and cache this way.
+- **Linux:** `-C link-arg=-Wl,--threads=<N>`, which limits how many threads
+  lld, mold, or wild use. It is part of the key, so links with different
+  counts are cached separately.
 - **Windows MSVC:** `-C link-arg=/STACK:<size>` (or `/STACK:<reserve>,<commit>`)
   and `/Brepro`. A `rustflags` entry such as `-C link-arg=/STACK:8000000`
   reaches every proc macro, build script, and binary in a workspace, so
@@ -239,6 +244,13 @@ which lets those links cache and leaves the debug map naming `deps/...` in
 every profile that shares the link. The same prefix covers
 `-Csplit-debuginfo=unpacked`, which keeps debug information in the objects
 rather than beside the binary.
+
+Those relative names only resolve from the profile directory, so mbx stores the
+objects with the link, restores them on a hit, and rewrites the program in your
+target directory to name them by absolute path, signing it again ad hoc. Panic
+backtraces and debuggers then find source lines from any working directory.
+Build scripts and proc macros keep the relative names, because other
+compilations are keyed by their bytes.
 
 ## Native libraries are inputs where nothing links
 
@@ -327,13 +339,14 @@ compiled while
 is off. Under the default, a macOS release or bench build with CMake-built
 native dependencies can still miss downstream of those archives;
 `mbx settings set ar_determinism always` covers it. The `archives` check in
-`mbx doctor` reports whether this host's archive tools stamp a timestamp.
-It tries `ar` and `ranlib` on `PATH`, falling back independently to `llvm-ar`
-and `llvm-ranlib` when the corresponding unprefixed command is missing,
-including on Windows. A command that runs but fails is reported rather than
-replaced by a fallback. This probes the host tools, not every dependency's
-configured or cross-compilation archiver; it does not control build-script
-tool selection.
+`mbx doctor` reports whether this host's archive tools stamp a timestamp. MSVC
+hosts archive with `lib.exe`, which `ZERO_AR_DATE` does not affect, so the check
+reports itself as not applicable there. Elsewhere it tries `ar` and `ranlib` on
+`PATH`, falling back independently to `llvm-ar` and `llvm-ranlib` when the
+corresponding unprefixed command is missing. A command that runs but fails is
+reported rather than replaced by a fallback. This probes the host tools, not
+every dependency's configured or cross-compilation archiver; it does not control
+build-script tool selection.
 
 Linked programs, tests, and proc macros that name a native library still
 bypass; see [Linker overrides and link arguments](#linker-overrides-and-link-arguments).
@@ -362,11 +375,14 @@ passes the compiler `-fdebug-prefix-map` for that directory, so the object
 records the same placeholder the key does and two target directories produce
 the same bytes.
 
-An object that still embeds a checkout or target path is stored under a
-checkout-specific key by default. `mbx settings set cc_store_path_specific
-false` (or `MBX_CC_STORE_PATH_SPECIFIC=0`) skips storing those objects; existing
-entries remain readable. Windows debug information can also record the object
-output path.
+An object that still embeds a path is stored under a key tied to the roots it
+names. One that names only a path outside the checkout, such as a registry
+source through `__FILE__`, is shared by every checkout with the same Cargo home.
+One that names the checkout or its target directory is reused only there.
+`mbx settings set cc_store_path_specific false` (or
+`MBX_CC_STORE_PATH_SPECIFIC=0`) skips storing those checkout-specific objects;
+existing entries remain readable. Windows debug information can also record the
+object output path.
 
 These path differences can affect debugging and byte-for-byte comparisons.
 `MBX_VERIFY=1` reports them as divergences, but a divergence alone does not

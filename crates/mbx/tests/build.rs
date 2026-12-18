@@ -65,6 +65,8 @@ impl Drop for BuildChildGuard {
     }
 }
 
+#[path = "build/baseline_state.rs"]
+mod baseline_state;
 #[cfg(unix)]
 #[path = "build/restored_binaries.rs"]
 mod restored_binaries;
@@ -235,6 +237,31 @@ fn inherited_toolchain_cargo_uses_its_absolute_rustc() {
             line.contains("--crate-name fixture") && line.contains(rustc.to_string_lossy().as_ref())
         }),
         "a plain launch did not pass Cargo's toolchain rustc: {stderr}"
+    );
+}
+
+/// `cargo run` gives the program every argument from its first one on, so an
+/// option there that Cargo also has is the program's. The build keeps its
+/// cache session, which writes the report a plain launch does not, and Cargo
+/// is never asked to read the file the program's option names.
+#[test]
+fn a_run_programs_own_config_option_keeps_the_cache_session() {
+    let store = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let reports = tempfile::tempdir().unwrap();
+    write_project(project.path());
+    std::fs::write(
+        project.path().join("src/main.rs"),
+        "fn main() {\n    let arguments: Vec<_> = std::env::args().skip(1).collect();\n    \
+         assert_eq!(arguments, [\"generate\", \"--config\", \"bindings.toml\"]);\n}\n",
+    )
+    .unwrap();
+    cargo_with(
+        project.path(),
+        store.path(),
+        &reports.path().join("report.json"),
+        &["run", "--offline", "generate", "--config", "bindings.toml"],
+        &[],
     );
 }
 
@@ -6860,6 +6887,81 @@ fn a_low_disk_floor_starts_collection_before_the_build_ends() {
     );
 }
 
+/// A dozen builds at once can outgrow every budget inside one `gc.interval`.
+/// Once the disk has lost more than `gc.max_growth_size` since the last
+/// collection, the next build sweeps without waiting the hour out.
+#[test]
+fn a_disk_that_lost_more_than_the_growth_limit_is_swept_before_the_interval() {
+    let store = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let reports = tempfile::tempdir().unwrap();
+    write_project(project.path());
+    let environment = [
+        ("MBX_GC_AUTO", "1"),
+        // Something to evict, so the first sweep leaves a report to wait for.
+        ("MBX_GC_MAX_SIZE", "1"),
+        ("MBX_GC_INTERVAL", "1h"),
+        ("MBX_GC_MIN_FREE_SIZE", "none"),
+        ("MBX_GC_MAX_GROWTH_SIZE", "1GiB"),
+    ];
+    let stamp = store.path().join("actions/gc/v1/last-sweep");
+    let record = store.path().join("actions/gc/v1/last-sweep-free");
+    let recorded_free = || {
+        std::fs::read_to_string(&record)
+            .ok()
+            .and_then(|record| record.split_whitespace().next()?.parse::<u64>().ok())
+    };
+
+    // Nothing has swept this store, so its first build is due a sweep.
+    build_with(
+        project.path(),
+        store.path(),
+        &reports.path().join("cold.json"),
+        &environment,
+    );
+    wait_for_sweep_report(store.path());
+    assert!(
+        recorded_free().is_some(),
+        "the sweep should record what the disk had free when it finished"
+    );
+
+    // As if that sweep finished ten minutes ago, inside the hour and past the
+    // five-minute floor, on a disk that had far more free than any disk has.
+    let swept = std::time::SystemTime::now() - std::time::Duration::from_secs(600);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&stamp)
+        .unwrap()
+        .set_modified(swept)
+        .unwrap();
+    std::fs::write(
+        &record,
+        format!("{:>20} {:>20} {:>64}\n", u64::MAX, "-", "-"),
+    )
+    .unwrap();
+
+    build_with(
+        project.path(),
+        store.path(),
+        &reports.path().join("warm.json"),
+        &environment,
+    );
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let stamped = || std::fs::metadata(&stamp).unwrap().modified().unwrap();
+    while stamped() <= swept + std::time::Duration::from_secs(300)
+        || recorded_free() == Some(u64::MAX)
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "growth past the limit should start a sweep inside the interval; its log says: {}",
+            std::fs::read_to_string(store.path().join("actions/gc/v1/sweep.log"))
+                .unwrap_or_default()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
 /// Wait for the collector a build started to leave its report.
 ///
 /// The collector is detached from the build, so a test that wants to observe
@@ -8793,11 +8895,13 @@ mod target_views {
         let reports = tempfile::tempdir().unwrap();
         write_project(gone.path());
 
+        // Without baseline state: a unit rustc wrote within the last minute
+        // is never collected, and this checkout's directory would stay.
         build_with(
             gone.path(),
             store.path(),
             &reports.path().join("gone.json"),
-            &[("MBX_TARGET_VIEWS", "1")],
+            &[("MBX_TARGET_VIEWS", "1"), ("MBX_SHARED_INCREMENTAL", "0")],
         );
         let directory = managed(gone.path());
         std::fs::remove_dir_all(gone.path()).unwrap();
@@ -8997,7 +9101,13 @@ fn verification_is_clean_across_target_directories() {
     let second = tempfile::tempdir().unwrap();
     write_project(project.path());
 
-    build_into_target(project.path(), store.path(), first.path(), &[]);
+    // Stored without state, so verification has a result to compare with.
+    build_into_target(
+        project.path(),
+        store.path(),
+        first.path(),
+        &[("MBX_SHARED_INCREMENTAL", "0")],
+    );
     let report = reports.path().join("verify.json");
     let stderr = build_into_target(
         project.path(),
@@ -9063,6 +9173,8 @@ exit "$status"
     let rustc = which::which("rustc").unwrap();
     let settings = [
         ("MBX_INCREMENTAL", "0"),
+        // Stored without state, so verification has a result to audit.
+        ("MBX_SHARED_INCREMENTAL", "0"),
         ("MBX_CACHE_LINKS", "0"),
         ("RUSTC", wrapper.to_str().unwrap()),
         ("TEST_REAL_RUSTC", rustc.to_str().unwrap()),
@@ -9650,7 +9762,13 @@ fn sampled_verification_reaches_wrappers_and_full_verification_overrides_it() {
     let store = tempfile::tempdir().unwrap();
     let reports = tempfile::tempdir().unwrap();
     write_project(project.path());
-    let settings = [("MBX_TARGET_VIEWS", "0"), ("MBX_INCREMENTAL", "0")];
+    // Verification compares against a result compiled without state, which a
+    // local build only stores for a workspace crate with the baseline off.
+    let settings = [
+        ("MBX_TARGET_VIEWS", "0"),
+        ("MBX_INCREMENTAL", "0"),
+        ("MBX_SHARED_INCREMENTAL", "0"),
+    ];
     build_with(
         project.path(),
         store.path(),
@@ -9905,6 +10023,10 @@ fn native_shim(shims: &Path, stem: &str) -> PathBuf {
 /// repointed at whichever binary started a session last. A job whose binary
 /// was then cleaned up left every other job's `HOST_CC` dangling, and their
 /// next C compile failed with `ToolNotFound`.
+///
+/// `HOST_CC` is now one path for every installation, so an update does not
+/// rerun the build scripts watching it, and each build reaches its own
+/// installation through `MBX_NATIVE_SHIMS_DIR`.
 #[cfg(unix)]
 #[test]
 fn another_installation_leaving_does_not_strand_the_c_shim() {
@@ -9931,7 +10053,8 @@ fn another_installation_leaving_does_not_strand_the_c_shim() {
             project.join("build.rs"),
             r#"fn main() {
     let compiler = std::env::var("HOST_CC").unwrap_or_default();
-    std::fs::write(std::env::var("HOST_CC_RECORD").unwrap(), compiler).unwrap();
+    let native = std::env::var("MBX_NATIVE_SHIMS_DIR").unwrap_or_default();
+    std::fs::write(std::env::var("HOST_CC_RECORD").unwrap(), format!("{compiler}\n{native}")).unwrap();
 }
 "#,
         )
@@ -9950,26 +10073,117 @@ fn another_installation_leaving_does_not_strand_the_c_shim() {
                 ("HOST_CC_RECORD", record.to_str().unwrap()),
             ],
         );
-        let host_cc = PathBuf::from(std::fs::read_to_string(&record).unwrap());
+        let recorded_text = std::fs::read_to_string(&record).unwrap();
+        let (host_cc, native) = recorded_text.split_once('\n').unwrap();
+        let (host_cc, native) = (PathBuf::from(host_cc), PathBuf::from(native));
         assert!(
             host_cc.starts_with(cache.join("shims")),
             "{name} should build through a C shim: {}",
             host_cc.display()
         );
-        recorded.push(host_cc);
+        assert!(
+            native.join(mbx::session::CC_SHIM_STEM).is_symlink(),
+            "{name} should name its own shim directory: {}",
+            native.display()
+        );
+        recorded.push((host_cc, native));
     }
-    assert_ne!(recorded[0], recorded[1], "each installation owns its shim");
+    assert_eq!(
+        recorded[0].0, recorded[1].0,
+        "every installation hands build scripts the same HOST_CC"
+    );
+    assert_ne!(
+        recorded[0].1, recorded[1].1,
+        "each installation owns its shim"
+    );
     std::fs::remove_dir_all(directory.path().join("leaving install")).unwrap();
 
-    // The staying job's build is still running with the path it was handed.
-    let probe = isolated_command(&recorded[0])
-        .arg("--version")
-        .output()
+    // The staying job's build is still running with the environment it was
+    // handed, and a build system that recorded the path may run it later
+    // outside any build.
+    for native in [Some(&recorded[0].1), None] {
+        let mut probe = isolated_command(&recorded[0].0);
+        probe.arg("--version").env_remove("MBX_NATIVE_SHIMS_DIR");
+        if let Some(native) = native {
+            probe.env("MBX_NATIVE_SHIMS_DIR", native);
+        }
+        let probe = probe.output().unwrap();
+        assert!(
+            probe.status.success(),
+            "the shim a build was handed must survive another install leaving: {}",
+            String::from_utf8_lossy(&probe.stderr)
+        );
+    }
+}
+
+/// A version manager or the GitHub action installs each mbx version at a
+/// new path. The C shim handed to build scripts used to be named after that
+/// path, so the first build after every update saw `HOST_CC` change and
+/// reran every build script that watches it -- the `cc` crate's -- and
+/// rebuilt everything that depends on those crates.
+#[cfg(unix)]
+#[test]
+fn updating_mbx_does_not_rerun_build_scripts_that_watch_host_cc() {
+    if !has_c_compiler() {
+        return;
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let cache = directory.path().join("cache");
+    let project = directory.path().join("project");
+    std::fs::create_dir_all(project.join("src")).unwrap();
+    std::fs::write(
+        project.join("Cargo.toml"),
+        "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(project.join("src/lib.rs"), "").unwrap();
+    // Declares what the `cc` crate declares, and counts its runs.
+    std::fs::write(
+        project.join("build.rs"),
+        r#"use std::io::Write;
+fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-env-changed=HOST_CC");
+    let mut runs = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(std::env::var("BUILD_SCRIPT_RUNS").unwrap())
         .unwrap();
+    writeln!(runs, "{}", std::env::var("HOST_CC").unwrap_or_default()).unwrap();
+}
+"#,
+    )
+    .unwrap();
+    generate_lockfile(&project);
+    let runs = directory.path().join("runs");
+    for version in ["old", "new"] {
+        let install = directory.path().join(format!("{version} install"));
+        std::fs::create_dir(&install).unwrap();
+        let executable = install.join("mbx");
+        std::fs::copy(env!("CARGO_BIN_EXE_mbx"), &executable).unwrap();
+        cargo_with_command(
+            isolated_command(&executable),
+            &project,
+            &cache,
+            &directory.path().join(format!("{version}.json")),
+            &["build", "--offline"],
+            &[
+                ("MBX_GC_AUTO", "0"),
+                ("MBX_BUILD_SCRIPT_EXECUTION", "0"),
+                ("BUILD_SCRIPT_RUNS", runs.to_str().unwrap()),
+            ],
+        );
+    }
+    let recorded = std::fs::read_to_string(&runs).unwrap();
+    let recorded: Vec<_> = recorded.lines().collect();
+    assert_eq!(
+        recorded.len(),
+        1,
+        "the build script should run once, not again after the update: {recorded:?}"
+    );
     assert!(
-        probe.status.success(),
-        "the shim a running build was handed must survive another install leaving: {}",
-        String::from_utf8_lossy(&probe.stderr)
+        recorded[0].starts_with(cache.join("shims").to_str().unwrap()),
+        "the build should have gone through a C shim: {recorded:?}"
     );
 }
 
@@ -10917,4 +11131,92 @@ fn damaged_shared_out_dir_falls_back_in_a_second_checkout() {
             );
         }
     }
+}
+
+/// A proc macro linked twice from the same inputs need not have the same bytes,
+/// and a checkout holding the other copy must still hit for what expands it.
+#[test]
+fn a_dependent_hits_across_proc_macro_builds_that_differ_by_bytes() {
+    let project = tempfile::tempdir().unwrap();
+    let store = tempfile::tempdir().unwrap();
+    let reports = tempfile::tempdir().unwrap();
+    let path = project.path();
+    std::fs::create_dir_all(path.join("src")).unwrap();
+    std::fs::create_dir_all(path.join("macros/src")).unwrap();
+    std::fs::write(
+        path.join("Cargo.toml"),
+        "[package]\nname = \"consumer\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nmacros = { path = \"macros\" }\n",
+    )
+    .unwrap();
+    std::fs::write(path.join("src/lib.rs"), "macros::nothing!();\n").unwrap();
+    std::fs::write(
+        path.join("macros/Cargo.toml"),
+        "[package]\nname = \"macros\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[lib]\nproc-macro = true\n",
+    )
+    .unwrap();
+    std::fs::write(
+        path.join("macros/src/lib.rs"),
+        "#[proc_macro]\npub fn nothing(_: proc_macro::TokenStream) -> proc_macro::TokenStream {\n    Default::default()\n}\n",
+    )
+    .unwrap();
+    generate_lockfile(path);
+    // Verification never carries state, so it shares keys only with a build
+    // that carried none either.
+    let without_state = ("MBX_SHARED_INCREMENTAL", "0");
+    build_with(
+        path,
+        store.path(),
+        &reports.path().join("cold.json"),
+        &[without_state],
+    );
+
+    // Verifying the macro has to leave its dependents keyed as a restore
+    // does, or they miss instead of being verified.
+    wipe_target(path);
+    let (stats, _) = build_with(
+        path,
+        store.path(),
+        &reports.path().join("verified.json"),
+        &[without_state, ("MBX_VERIFY", "1")],
+    );
+    assert_eq!(count(&stats, "verifications"), 2, "{stats}");
+
+    // Stand in for another link of the same compilation: other bytes, recorded
+    // as produced by the same action.
+    let records = find_files(&path.join("target"), |path| {
+        file_name_is(path, |name| name.ends_with(".mbx-action"))
+            && path.to_string_lossy().contains("macros")
+    });
+    assert_eq!(records.len(), 1, "{records:?}");
+    let library = records[0].with_extension("");
+    let mut bytes = std::fs::read(&library).unwrap();
+    bytes.extend_from_slice(b"another link");
+    // The restored or stored file may be a read-only link into the store.
+    std::fs::remove_file(&library).unwrap();
+    std::fs::write(&library, &bytes).unwrap();
+    let mut record: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&records[0]).unwrap()).unwrap();
+    record["artifact"] = serde_json::to_value(mbx_cache_core::CacheDigest::blake3(&bytes)).unwrap();
+    std::fs::write(
+        &records[0],
+        mbx_cache_core::canonical_json(&record).unwrap(),
+    )
+    .unwrap();
+
+    let clean = Command::new(cargo())
+        .current_dir(path)
+        .args(["clean", "--offline", "-p", "consumer"])
+        .env_remove("CARGO_TARGET_DIR")
+        .status()
+        .unwrap();
+    assert!(clean.success());
+    let (stats, _) = build_with(
+        path,
+        store.path(),
+        &reports.path().join("relinked.json"),
+        &[without_state],
+    );
+
+    assert_eq!(count(&stats, "misses"), 0, "{stats}");
+    assert_eq!(count(&stats, "hits"), 1, "{stats}");
 }

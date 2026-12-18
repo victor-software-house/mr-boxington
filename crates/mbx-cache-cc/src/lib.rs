@@ -143,12 +143,17 @@ const SUPPORTED_F_FLAGS: &[&str] = &[
     "no-exceptions",
     "no-fast-math",
     "no-finite-math-only",
+    // GCC merges identical read-only variables and still registers each with
+    // AddressSanitizer, which rustc's runtime reports as an ODR violation;
+    // cc-rs turns the merge off when it adds `-fsanitize=address`.
+    "no-ipa-icf-variables",
     "no-lto",
     "no-math-errno",
     "no-omit-frame-pointer",
     "no-plt",
     "no-reciprocal-math",
     "no-rtti",
+    "no-sanitize",
     "no-semantic-interposition",
     "no-stack-protector",
     "no-strict-aliasing",
@@ -160,6 +165,13 @@ const SUPPORTED_F_FLAGS: &[&str] = &[
     "pie",
     "reciprocal-math",
     "rtti",
+    // cc-rs adds `-fsanitize=address` when Cargo builds Rust with
+    // `-Zsanitizer=address`. Sanitizer names are not paths, and the
+    // ignorelists Clang reads by default come from its own resource
+    // directory and are listed in the dependency file. Options that name
+    // files, such as `-fsanitize-ignorelist=`, have names of their own and
+    // stay unmodeled.
+    "sanitize",
     "sanitize-undefined-strip-path-components",
     "short-enums",
     "signed-char",
@@ -775,6 +787,8 @@ struct CcInputDescriptor {
 struct CcActionDescriptor {
     #[serde(skip_serializing_if = "Option::is_none")]
     path_binding: Option<CcPathBinding>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bound_paths: Option<CcBoundPaths>,
     version: u8,
     kind: &'static str,
     adapter_version: u8,
@@ -836,11 +850,46 @@ struct PreprocessingContext {
 }
 
 /// Literal path spellings retained by an object, unlike portable debug paths.
+///
+/// This is the binding of an object whose retained roots are not known: every
+/// root, the working directory and every argument as spelled.
 #[derive(Debug, Serialize)]
 struct CcPathBinding {
     working_dir: PathBuf,
     arguments: Vec<Argument>,
     roots: BTreeMap<String, PathBuf>,
+}
+
+/// The literal paths behind the roots an object is known to retain.
+///
+/// An object that keeps `__FILE__` of a registry source names Cargo's home and
+/// nothing of the checkout that built it. Binding only the roots it names lets
+/// every checkout with the same Cargo home share it, where [`CcPathBinding`]
+/// ties it to one checkout and one target directory.
+#[derive(Debug, Serialize)]
+struct CcBoundPaths {
+    /// Where each retained placeholder points. `None` is a placeholder this
+    /// compilation has no root for, which no stored object can match.
+    roots: BTreeMap<String, Option<PathBuf>>,
+    /// The working directory as spelled, when it lies under a retained root.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    working_dir: Option<PathBuf>,
+    /// The arguments as spelled that name a path under a retained root, and
+    /// every relative one: `src/a.c` and `./src/a.c` are different `__FILE__`
+    /// strings, and neither depends on where the checkout is.
+    arguments: Vec<Argument>,
+}
+
+/// How much of a compilation's literal path spelling its action is tied to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CcPathBindingScope<'a> {
+    /// The output retained no mapped path, so equivalent checkouts share it.
+    Portable,
+    /// The output retained a path and nothing says under which root, so the
+    /// action is tied to every root and to the command line as spelled.
+    EveryRoot,
+    /// The output retained paths under the roots with these placeholders only.
+    Roots(&'a [String]),
 }
 
 /// Normalized input names from the last successful execution of one modeled
@@ -857,6 +906,10 @@ struct CcPathBinding {
 pub struct CcInputPrediction {
     /// The output retained literal paths and requires a path-specific action key.
     pub path_specific: bool,
+    /// Placeholders of the mapped roots whose paths the output retained, when
+    /// `path_specific`. `None` is a record that does not say, and binds the
+    /// action to every root.
+    pub bound_roots: Option<Vec<String>>,
     /// Prediction schema version.
     pub version: u8,
     /// Normalized input paths, including include-manifest entries.
@@ -894,6 +947,8 @@ const MAX_DECODED_PREDICTION_BYTES: usize = 16 * 1024 * 1024;
 struct CcInputPredictionWire {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     path_specific: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bound_roots: Option<Vec<String>>,
     version: u8,
     inputs: Vec<String>,
     environment: Vec<String>,
@@ -913,6 +968,7 @@ impl Serialize for CcInputPrediction {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         CcInputPredictionWire {
             path_specific: self.path_specific,
+            bound_roots: self.bound_roots.clone(),
             version: self.version,
             inputs: if self.version == PREDICTION_VERSION {
                 mbx_cache_core::prefix_coding::compact_paths(&self.inputs)
@@ -958,6 +1014,7 @@ impl<'de> Deserialize<'de> for CcInputPrediction {
         };
         Ok(Self {
             path_specific: wire.path_specific,
+            bound_roots: wire.bound_roots,
             version,
             inputs,
             environment: wire.environment,
@@ -1235,7 +1292,25 @@ impl CcInvocation {
         context: CcActionContext,
         path_specific: bool,
     ) -> Result<CcAction, CcBypassReason> {
-        ActionBuilder::new(self, context).build(path_specific)
+        self.action_bound_to(
+            context,
+            if path_specific {
+                CcPathBindingScope::EveryRoot
+            } else {
+                CcPathBindingScope::Portable
+            },
+        )
+    }
+
+    /// Build an action tied to as much of the literal path spelling as the
+    /// output is known to retain. Portable actions keep their existing keys,
+    /// and so do actions tied to every root.
+    pub fn action_bound_to(
+        &self,
+        context: CcActionContext,
+        scope: CcPathBindingScope<'_>,
+    ) -> Result<CcAction, CcBypassReason> {
+        ActionBuilder::new(self, context).build(scope)
     }
 
     /// Record the normalized inputs of a successful compile so the next cold
@@ -1256,6 +1331,7 @@ impl CcInvocation {
         let scan = builder.search_order_scan();
         Ok(CcInputPrediction {
             path_specific: false,
+            bound_roots: None,
             version: PREDICTION_VERSION,
             inputs,
             environment: context.environment.keys().cloned().collect(),
@@ -1271,6 +1347,24 @@ impl CcInvocation {
 }
 
 impl CcInputPrediction {
+    /// Give `context` the search-order answer this prediction read, so the
+    /// action built from it next does not scan every header again for the
+    /// same answer. Only for a prediction just made from `context`: its
+    /// answer describes the contents of exactly those inputs.
+    pub fn lend_search_order_to(&self, context: &mut CcActionContext) {
+        context.search_order_dependent = self.search_order_dependent;
+        context.search_order_operands = self.search_order_operands.clone();
+    }
+
+    /// What the action of this compilation is tied to.
+    pub fn path_binding(&self) -> CcPathBindingScope<'_> {
+        match (&self.bound_roots, self.path_specific) {
+            (_, false) => CcPathBindingScope::Portable,
+            (Some(roots), true) => CcPathBindingScope::Roots(roots),
+            (None, true) => CcPathBindingScope::EveryRoot,
+        }
+    }
+
     /// Rehash the predicted paths and recompute include manifests. The caller
     /// still recomputes the full action digest, so changed inputs are misses.
     pub fn discover(
@@ -1566,7 +1660,7 @@ impl<'a> ActionBuilder<'a> {
         }
     }
 
-    fn build(self, path_specific: bool) -> Result<CcAction, CcBypassReason> {
+    fn build(self, scope: CcPathBindingScope<'_>) -> Result<CcAction, CcBypassReason> {
         self.validate_mappings()?;
         let canonical_includes = self.include_order_is_irrelevant();
         let invocation = self.invocation_descriptor(canonical_includes)?;
@@ -1621,17 +1715,29 @@ impl<'a> ActionBuilder<'a> {
         } else {
             self.invocation.arguments.clone()
         };
+        let (path_binding, bound_paths) = match scope {
+            CcPathBindingScope::Portable => (None, None),
+            CcPathBindingScope::EveryRoot => (
+                Some(CcPathBinding {
+                    working_dir: self.context.working_dir.clone(),
+                    arguments: binding_arguments,
+                    roots: self
+                        .context
+                        .path_mappings
+                        .iter()
+                        .map(|mapping| (mapping.placeholder.clone(), mapping.root.clone()))
+                        .collect(),
+                }),
+                None,
+            ),
+            CcPathBindingScope::Roots(placeholders) => (
+                None,
+                Some(self.bound_paths(placeholders, binding_arguments)),
+            ),
+        };
         let descriptor = CcActionDescriptor {
-            path_binding: path_specific.then(|| CcPathBinding {
-                working_dir: self.context.working_dir.clone(),
-                arguments: binding_arguments,
-                roots: self
-                    .context
-                    .path_mappings
-                    .iter()
-                    .map(|mapping| (mapping.placeholder.clone(), mapping.root.clone()))
-                    .collect(),
-            }),
+            path_binding,
+            bound_paths,
             version: ACTION_SCHEMA_VERSION,
             kind: "cc",
             adapter_version: ADAPTER_VERSION,
@@ -1812,6 +1918,64 @@ impl<'a> ActionBuilder<'a> {
         scan
     }
 
+    /// The literal spellings an object that retains `placeholders` depends on.
+    fn bound_paths(&self, placeholders: &[String], arguments: Vec<Argument>) -> CcBoundPaths {
+        let bound = placeholders
+            .iter()
+            .map(String::as_str)
+            .collect::<BTreeSet<_>>();
+        // The root a spelling lies under, taking roots as mapped and as their
+        // links resolve: the deepest one, as normalization does. A checkout in
+        // the home directory is under its own root, not under home's.
+        let spelled_under = |path: &Path| {
+            self.context
+                .path_mappings
+                .iter()
+                .chain(&self.mappings)
+                .filter(|mapping| path.starts_with(&mapping.root))
+                .max_by_key(|mapping| mapping.root.components().count())
+                .map(|mapping| mapping.placeholder.as_str())
+        };
+        // An object names a path as it was spelled, and the spelling can lie
+        // under a bound root while the file it resolves to lies under another:
+        // a link in the home directory to a registry source. Either one keeps
+        // the spelling in the key. So does a spelling under no root at all, a
+        // link from elsewhere into a checkout: the scan has no root to find
+        // it by, so it cannot say the object left that spelling out. A path
+        // that does not normalize is kept for the same reason.
+        let retained = |path: &Path| {
+            spelled_under(path).is_none_or(|name| bound.contains(name))
+                || self.normalize_path(path).map_or(true, |normalized| {
+                    placeholder_of(&normalized).is_some_and(|name| bound.contains(name))
+                })
+        };
+        CcBoundPaths {
+            roots: bound
+                .iter()
+                .map(|name| {
+                    let root = self
+                        .context
+                        .path_mappings
+                        .iter()
+                        .find(|mapping| mapping.placeholder == *name)
+                        .map(|mapping| mapping.root.clone());
+                    ((*name).to_owned(), root)
+                })
+                .collect(),
+            working_dir: retained(&self.context.working_dir)
+                .then(|| self.context.working_dir.clone()),
+            arguments: arguments
+                .into_iter()
+                .filter(|argument| match argument {
+                    Argument::Plain(_) => false,
+                    Argument::Path { path, .. }
+                    | Argument::PrefixMap { from: path, .. }
+                    | Argument::Source(path) => path.is_relative() || retained(path),
+                })
+                .collect(),
+        }
+    }
+
     fn invocation_descriptor(
         &self,
         canonical_includes: bool,
@@ -1961,6 +2125,13 @@ impl<'a> ActionBuilder<'a> {
             None => self.normalize_path(path),
         }
     }
+}
+
+/// The placeholder a normalized path begins with, if it lies under a mapped
+/// root.
+fn placeholder_of(normalized: &str) -> Option<&str> {
+    let (name, _) = normalized.strip_prefix("${")?.split_once('}')?;
+    Some(name)
 }
 
 /// Sort each maximal run of consecutive items that `key` selects, leaving

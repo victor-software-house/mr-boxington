@@ -49,6 +49,8 @@ mod remote_http;
 mod remote_s3;
 mod shared_file;
 mod sigv4;
+mod stall;
+mod upload_timer;
 mod uploads;
 
 pub use action_slot::ActionSlot;
@@ -241,7 +243,9 @@ pub struct RemoteCacheConfig {
     pub oidc_audience: Option<String>,
     /// Maximum time allowed to establish a connection.
     pub connect_timeout: Duration,
-    /// Maximum time without response progress for ordinary requests.
+    /// Maximum time without progress: without response data for ordinary
+    /// requests, and without the server taking more of the body or answering
+    /// for blob uploads.
     pub read_timeout: Duration,
     /// Deadline for one blob download, spanning every retry attempt and the
     /// backoff between them rather than bounding a single attempt.
@@ -365,10 +369,10 @@ impl RemoteCacheClient {
     /// them for the rest of the session rather than failing the build.
     ///
     /// `Duration::ZERO` keeps reading however long the remote takes to fail.
-    /// Has no effect on an S3 backend, which has no such deadline to repeat.
     pub fn with_read_stall_budget(mut self, budget: Duration) -> Self {
-        if let Backend::Http(client) = &mut self.backend {
-            client.set_read_stall_budget(budget);
+        match &mut self.backend {
+            Backend::Http(client) => client.set_read_stall_budget(budget),
+            Backend::S3(store) => store.set_read_stall_budget(budget),
         }
         self
     }
@@ -382,10 +386,10 @@ impl RemoteCacheClient {
     /// Uploads are best effort, so abandoning them never fails the build.
     ///
     /// `Duration::ZERO` keeps uploading however long the remote takes to fail.
-    /// Has no effect on an S3 backend.
     pub fn with_write_stall_budget(mut self, budget: Duration) -> Self {
-        if let Backend::Http(client) = &mut self.backend {
-            client.set_write_stall_budget(budget);
+        match &mut self.backend {
+            Backend::Http(client) => client.set_write_stall_budget(budget),
+            Backend::S3(store) => store.set_write_stall_budget(budget),
         }
         self
     }
@@ -395,7 +399,7 @@ impl RemoteCacheClient {
     pub fn writes_abandoned(&self) -> bool {
         match &self.backend {
             Backend::Http(client) => client.writes_abandoned(),
-            Backend::S3(_) => false,
+            Backend::S3(store) => store.writes_abandoned(),
         }
     }
 
@@ -729,6 +733,17 @@ async fn read_bounded_json(response: reqwest::Response, what: &str) -> Result<Ve
 }
 
 async fn read_json_within(response: reqwest::Response, what: &str, limit: u64) -> Result<Vec<u8>> {
+    read_json_idle(response, what, limit, Duration::MAX).await
+}
+
+/// [`read_json_within`] that also fails once the body sends nothing for `idle`,
+/// for a response from a client without a read timeout.
+async fn read_json_idle(
+    response: reqwest::Response,
+    what: &str,
+    limit: u64,
+    idle: Duration,
+) -> Result<Vec<u8>> {
     if let Some(length) = response.content_length()
         && length > limit
     {
@@ -736,7 +751,13 @@ async fn read_json_within(response: reqwest::Response, what: &str, limit: u64) -
     }
     let mut response = response;
     let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await? {
+    while let Some(chunk) = tokio::time::timeout(idle, response.chunk())
+        .await
+        .map_err(|_| {
+            eyre::Report::new(TransientRequest::Other("the response stopped arriving"))
+                .wrap_err(format!("remote cache {what} sent nothing for {idle:?}"))
+        })??
+    {
         if bytes.len() as u64 + chunk.len() as u64 > limit {
             bail!("remote cache {what} exceeded the {limit} byte limit");
         }
@@ -820,6 +841,9 @@ fn is_dns_error(error: &(dyn std::error::Error + 'static)) -> bool {
 #[derive(Debug)]
 pub(crate) enum TransientRequest {
     Other(&'static str),
+    /// A concurrent conditional write to the same key, which says another
+    /// writer got there first, not that the remote is unhealthy.
+    Conflict,
     S3 {
         throttled: bool,
         retry_after: Option<Duration>,
@@ -848,12 +872,35 @@ impl std::fmt::Display for TransientRequest {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(match self {
             Self::Other(message) => message,
+            Self::Conflict => "conditional request conflict",
             Self::S3 { .. } => "the store asked to be retried",
         })
     }
 }
 
 impl std::error::Error for TransientRequest {}
+
+/// How long the remote asked to be left alone before a failed request is
+/// tried again, from a `Retry-After` header on a throttled or unavailable S3
+/// response.
+pub(crate) fn requested_retry_wait(error: &eyre::Report) -> Option<Duration> {
+    match error.downcast_ref::<TransientRequest>() {
+        Some(TransientRequest::S3 {
+            retry_after: Some(retry_after),
+            ..
+        }) => Some(*retry_after),
+        _ => None,
+    }
+}
+
+/// Whether a remote write failed because a concurrent conditional write to the
+/// same key won the race. It is retried like any transient failure, but says
+/// nothing about the remote's health.
+pub(crate) fn is_write_conflict(error: &eyre::Report) -> bool {
+    error
+        .chain()
+        .any(|source| matches!(source.downcast_ref(), Some(TransientRequest::Conflict)))
+}
 
 pub(crate) fn is_transient(error: &eyre::Report) -> bool {
     // The connection failure underneath is transient, but the remote has been
@@ -883,7 +930,28 @@ pub(crate) fn is_transient(error: &eyre::Report) -> bool {
     })
 }
 
-async fn retry_async<F, Fut, T>(verb: &str, url: &Url, retries: i64, mut operation: F) -> Result<T>
+async fn retry_async<F, Fut, T>(verb: &str, url: &Url, retries: i64, operation: F) -> Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T>>,
+{
+    retry_async_within(None, verb, url, retries, operation).await
+}
+
+/// [`retry_async`], charging any wait the remote asks for before a retry
+/// (`Retry-After`) against `budget`.
+///
+/// The wait is charged only when a retry follows, since only then is it slept
+/// out. A store that asks for longer than the budget has left thereby spends
+/// it at once, and the operation is abandoned instead of holding the build
+/// open for the wait. A conflicting conditional write is not charged.
+async fn retry_async_within<F, Fut, T>(
+    budget: Option<&stall::StallBudget>,
+    verb: &str,
+    url: &Url,
+    retries: i64,
+    mut operation: F,
+) -> Result<T>
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = Result<T>>,
@@ -899,12 +967,16 @@ where
                 let Some(delay) = delays.next() else {
                     return Err(error);
                 };
-                let delay = match error.downcast_ref::<TransientRequest>() {
-                    Some(TransientRequest::S3 {
-                        retry_after: Some(retry_after),
-                        ..
-                    }) => delay.max(*retry_after),
-                    _ => delay,
+                let requested = requested_retry_wait(&error);
+                if let (Some(budget), Some(wait)) = (budget, requested)
+                    && !is_write_conflict(&error)
+                {
+                    budget.charge(wait);
+                    budget.check()?;
+                }
+                let delay = match requested {
+                    Some(retry_after) => delay.max(retry_after),
+                    None => delay,
                 };
                 warn!(
                     "HTTP {verb} {url} attempt {attempt} failed after {:?} (transient): {error}; retrying in {delay:?}",

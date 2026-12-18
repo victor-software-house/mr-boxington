@@ -1,7 +1,7 @@
 //! Build-session lifecycle: the cache agent, its transport, and the rustc shim
 //! that cargo invokes through `RUSTC_WRAPPER`.
 
-use crate::config::{Config, MinFree};
+use crate::config::{Config, MinFree, SweepTriggers};
 use crate::events::{ActionDetail, ActionOutcome, EventWriter};
 use crate::util::duration_ns;
 use eyre::Result;
@@ -40,7 +40,8 @@ pub(crate) mod workspace;
 use client::validate_handshake_response;
 use client::{request_agent_at, request_standalone_agent};
 pub(crate) use diagnostics::{
-    note, report_shim_debug, report_shim_error, report_shim_warning, reserve_stderr_for_compiler,
+    note, report_shim_debug, report_shim_error, report_shim_flight_join_debug,
+    report_shim_progress, report_shim_wait_debug, report_shim_warning, reserve_stderr_for_compiler,
 };
 pub(crate) use server::listener_unavailable;
 use server::spawn_server;
@@ -49,7 +50,7 @@ pub(crate) use server::{SOCKET_FILE, create_fifo, socket_bind_unavailable};
 pub(crate) use shims::CC_CRATE_ENV;
 #[cfg(all(test, windows))]
 use shims::link_path_shim;
-use shims::{CcShims, install_cc_shims, install_session_shims, is_shim_directory};
+use shims::{CcShims, NativeShims, install_cc_shims, install_session_shims, is_shim_directory};
 pub use shims::{
     PathShims, ShimLink, install_path_shims, install_shim, install_shim_named, shim_file_name,
 };
@@ -115,6 +116,9 @@ pub(crate) const SHARED_INCREMENTAL_ENV: &str = "MBX_SESSION_SHARED_INCREMENTAL"
 /// `0` when shared incremental state is fetched but never packed; see
 /// [`incremental_state_packing_requested`].
 pub(crate) const PACK_INCREMENTAL_ENV: &str = "MBX_SESSION_PACK_INCREMENTAL";
+/// `1` when a workspace unit keeps rustc state from its first compilation and
+/// that result is stored; see [`baseline_incremental_requested`].
+pub(crate) const BASELINE_INCREMENTAL_ENV: &str = "MBX_SESSION_BASELINE_INCREMENTAL";
 /// A file the first rustc-wrapper call of a build writes its compiler's sysroot
 /// to, when the session warming the compiler could not tell which toolchain
 /// Cargo would use; empty when the session wants no answer. See
@@ -122,6 +126,8 @@ pub(crate) const PACK_INCREMENTAL_ENV: &str = "MBX_SESSION_PACK_INCREMENTAL";
 pub(crate) const COMPILER_WARM_REQUEST_ENV: &str = "MBX_COMPILER_WARM_REQUEST";
 pub(crate) const GC_AUTO_ENV: &str = "MBX_SESSION_GC_AUTO";
 pub(crate) const GC_MIN_FREE_ENV: &str = "MBX_SESSION_GC_MIN_FREE";
+/// The resolved `gc.max_growth_size` in bytes; empty when it is off.
+pub(crate) const GC_MAX_GROWTH_ENV: &str = "MBX_SESSION_GC_MAX_GROWTH";
 pub(crate) const GC_CACHE_DIR_ENV: &str = "MBX_SESSION_GC_CACHE_DIR";
 pub(crate) const GC_TARGET_ROOT_ENV: &str = "MBX_SESSION_GC_TARGET_ROOT";
 pub(crate) const GC_EXECUTABLE_ENV: &str = "MBX_SESSION_GC_EXECUTABLE";
@@ -149,11 +155,16 @@ static SHIM_STAGING_NONCE: AtomicU64 = AtomicU64::new(0);
 /// Encode only the resolved retention input the compiler shim needs. The
 /// share form is resolved against the disk being checked, so it cannot be
 /// turned into one byte value while the Cargo session is starting.
-fn session_gc_environment(config: &Config, min_free: Option<MinFree>) -> Vec<(String, String)> {
-    let min_free = min_free.map_or_else(String::new, |min_free| match min_free {
-        MinFree::ShareOfDisk => "share".into(),
-        MinFree::Bytes(bytes) => bytes.to_string(),
-    });
+fn session_gc_environment(config: &Config, triggers: SweepTriggers) -> Vec<(String, String)> {
+    let min_free = triggers
+        .min_free
+        .map_or_else(String::new, |min_free| match min_free {
+            MinFree::ShareOfDisk => "share".into(),
+            MinFree::Bytes(bytes) => bytes.to_string(),
+        });
+    let max_growth = triggers
+        .max_growth_bytes
+        .map_or_else(String::new, |bytes| bytes.to_string());
     // The shim runs from the crate it is compiling, so a relative cache path
     // would probe that crate's disk and could start a collector for a stray
     // cache there. Keep this session-only path separate from MBX_CACHE_DIR so
@@ -172,6 +183,7 @@ fn session_gc_environment(config: &Config, min_free: Option<MinFree>) -> Vec<(St
     vec![
         (GC_AUTO_ENV.into(), u8::from(config.gc.auto).to_string()),
         (GC_MIN_FREE_ENV.into(), min_free),
+        (GC_MAX_GROWTH_ENV.into(), max_growth),
         (GC_CACHE_DIR_ENV.into(), absolute(&config.cache_dir)),
         (GC_TARGET_ROOT_ENV.into(), absolute(&config.target.root)),
         (GC_EXECUTABLE_ENV.into(), executable),
@@ -186,21 +198,25 @@ pub(crate) fn create_session_dir() -> std::io::Result<tempfile::TempDir> {
     tempfile::Builder::new().prefix("mbx-session-").tempdir()
 }
 
-/// Resolve the session-only low-disk setting without consulting configuration.
-/// A missing or malformed value deliberately disables the shim hook.
-pub(crate) fn low_disk_min_free() -> Option<MinFree> {
-    low_disk_min_free_from_environment(
+/// Resolve the session-only sweep settings without consulting configuration.
+/// A missing or malformed value turns its own check off, and the shim hook
+/// with it once neither is left.
+pub(crate) fn session_sweep_triggers() -> Option<SweepTriggers> {
+    sweep_triggers_from_environment(
         std::env::var(GC_AUTO_ENV).ok().as_deref(),
         std::env::var(GC_MIN_FREE_ENV).ok().as_deref(),
+        std::env::var(GC_MAX_GROWTH_ENV).ok().as_deref(),
     )
 }
 
-/// Check the session's resolved cache disk after a real compiler invocation.
+/// Check the session's resolved cache disk after a real compiler invocation:
+/// for less free space than `gc.min_free_size`, and for more lost since the
+/// last collection than `gc.max_growth_size`.
 ///
 /// Persistent wrappers leave the session-only settings absent or empty, so
 /// they never load configuration just to decide whether to probe the disk.
-pub(crate) fn check_low_disk_after_compile() {
-    let Some(min_free) = low_disk_min_free() else {
+pub(crate) fn check_disk_after_compile() {
+    let Some(triggers) = session_sweep_triggers() else {
         return;
     };
     let session_path = |name: &str| std::env::var_os(name).filter(|path| !path.is_empty());
@@ -214,7 +230,7 @@ pub(crate) fn check_low_disk_after_compile() {
     let mut config = match Config::load() {
         Ok(config) => config,
         Err(error) => {
-            log::debug!("the low-disk sweep check could not load configuration: {error:#}");
+            log::debug!("the sweep check could not load configuration: {error:#}");
             return;
         }
     };
@@ -222,21 +238,29 @@ pub(crate) fn check_low_disk_after_compile() {
     // here would name that crate's disk instead of the session's.
     config.cache_dir = cache_dir.into();
     config.target.root = target_root.into();
-    crate::cli::schedule_low_disk_sweep(&config, min_free, &crate::util::disk_space, &|config| {
-        crate::cli::spawn_collector_from(Path::new(&executable), config)
-    });
+    crate::cli::schedule_sweep_after_compile(
+        &config,
+        triggers,
+        &crate::util::disk_space,
+        &|config| crate::cli::spawn_collector_from(Path::new(&executable), config),
+    );
 }
 
-fn low_disk_min_free_from_environment(
+fn sweep_triggers_from_environment(
     auto: Option<&str>,
     min_free: Option<&str>,
-) -> Option<MinFree> {
+    max_growth: Option<&str>,
+) -> Option<SweepTriggers> {
     (auto == Some("1")).then_some(())?;
-    match min_free? {
-        "share" => Some(MinFree::ShareOfDisk),
-        value if !value.is_empty() => value.parse().ok().map(MinFree::Bytes),
-        _ => None,
-    }
+    let triggers = SweepTriggers {
+        min_free: match min_free {
+            Some("share") => Some(MinFree::ShareOfDisk),
+            Some(value) => value.parse().ok().map(MinFree::Bytes),
+            None => None,
+        },
+        max_growth_bytes: max_growth.and_then(|value| value.parse().ok()),
+    };
+    (triggers != SweepTriggers::default()).then_some(triggers)
 }
 
 /// A cache session: the agent, its listener, and the shim cargo will invoke.
@@ -247,13 +271,14 @@ pub struct CacheSession {
     _rustc_shim_lease: shims::ShimLease,
     rustdoc_shim: PathBuf,
     cc_shims: Option<CcShims>,
-    cmake_shims_dir: PathBuf,
+    native_shims: NativeShims,
     staging: PathBuf,
     verify: bool,
     verify_sample_rate: u8,
     incremental: bool,
     share_out_dir: bool,
     restore_hardlink: bool,
+    build_servers: Vec<String>,
     store_hardlink: bool,
     share_workspace_root: bool,
     cc_store_path_specific: bool,
@@ -282,6 +307,8 @@ pub struct CacheSession {
     started: Instant,
     shutdown: Mutex<Option<oneshot::Sender<()>>>,
     server: Mutex<Option<JoinHandle<Result<()>>>>,
+    /// The manifest load `begin` started ahead of the first shim.
+    manifest_load: Mutex<Option<JoinHandle<()>>>,
     task: Arc<SessionTask>,
 }
 
@@ -322,7 +349,14 @@ impl CacheSession {
         config: &Config,
         events_max_size: Option<u64>,
     ) -> Result<Self> {
-        Self::start_with_jobs(session_dir, config, None, events_max_size, None).await
+        Self::start_with_jobs(
+            session_dir,
+            config,
+            None,
+            events_max_size,
+            SweepTriggers::default(),
+        )
+        .await
     }
 
     /// Start a session with the resolved automatic-collection policy.
@@ -330,9 +364,9 @@ impl CacheSession {
         session_dir: &Path,
         config: &Config,
         events_max_size: Option<u64>,
-        min_free: Option<MinFree>,
+        sweep_triggers: SweepTriggers,
     ) -> Result<Self> {
-        Self::start_with_jobs(session_dir, config, None, events_max_size, min_free).await
+        Self::start_with_jobs(session_dir, config, None, events_max_size, sweep_triggers).await
     }
 
     /// Start a session whose Cargo jobserver limits compiler concurrency.
@@ -344,7 +378,7 @@ impl CacheSession {
         config: &Config,
         cargo_jobs: Option<u64>,
         events_max_size: Option<u64>,
-        min_free: Option<MinFree>,
+        sweep_triggers: SweepTriggers,
     ) -> Result<Self> {
         let session_shims = install_session_shims(session_dir, &config.shims_dir)?;
         let (shim, rustdoc_shim) = (session_shims.rustc, session_shims.rustdoc);
@@ -362,6 +396,10 @@ impl CacheSession {
         let staging = session_dir.join("staging");
         std::fs::create_dir(&staging)?;
         let store = config.store_dir();
+        #[cfg(windows)]
+        if let Err(error) = crate::store::prepare_export_run_lock(&store) {
+            debug!("could not prepare the export lock before starting the build: {error}");
+        }
         let task = Arc::new(SessionTask {
             identity: std::sync::OnceLock::new(),
             initialized: tokio::sync::OnceCell::new(),
@@ -377,7 +415,9 @@ impl CacheSession {
         } else {
             CacheAgent::new(store.clone(), VERSION)
         };
-        let agent = with_store_reserve(agent, config);
+        let agent = with_store_reserve(agent, config).with_progress_reporter(|message| {
+            note(&format!("mbx[warning]: {message}"));
+        });
         let events = config
             .events
             .then(|| Arc::new(EventWriter::with_limit(&store, events_max_size)))
@@ -410,13 +450,14 @@ impl CacheSession {
             _rustc_shim_lease: rustc_shim_lease,
             rustdoc_shim,
             cc_shims,
-            cmake_shims_dir: session_shims.native,
+            native_shims: session_shims.native,
             staging,
             verify: config.verify,
             verify_sample_rate: config.verify_sample_rate,
             incremental: config.incremental,
             share_out_dir: config.share_out_dir,
             restore_hardlink: config.restore_hardlink,
+            build_servers: config.build_servers.clone(),
             store_hardlink: config.store_hardlink_enabled(),
             share_workspace_root: config.share_workspace_root,
             cc_store_path_specific: config.cc_store_path_specific,
@@ -425,7 +466,7 @@ impl CacheSession {
             agent,
             events,
             scheduler_env: crate::scheduler::session_environment_with_jobs(config, cargo_jobs),
-            gc_env: session_gc_environment(config, min_free),
+            gc_env: session_gc_environment(config, sweep_triggers),
             store,
             incremental_root: config.cache_dir.join("incremental"),
             out_dir_root: config.cache_dir.join(crate::out_dir::ROOT),
@@ -435,6 +476,7 @@ impl CacheSession {
             started: Instant::now(),
             shutdown: Mutex::new(Some(shutdown_tx)),
             server: Mutex::new(Some(server)),
+            manifest_load: Mutex::new(None),
             task,
         })
     }
@@ -478,16 +520,20 @@ impl CacheSession {
         {
             let agent = self.agent.clone();
             let task = Arc::clone(&self.task);
-            tokio::spawn(async move {
+            let load = tokio::spawn(async move {
                 server::initialize_task(&agent, &task).await;
             });
+            *self.manifest_load.lock().unwrap() = Some(load);
         }
+        let (export_group, export_lease) =
+            export_run_lease(&self.store, std::env::var(CACHE_EXPORT_GROUP_ENV).ok());
         let action_run = Some(ActionRun {
             run: identity.clone(),
             receipt: build_receipt_run(&identity),
             identity: identity.clone(),
             workspace_root: workspace_root.to_path_buf(),
-            export_group: std::env::var(CACHE_EXPORT_GROUP_ENV).ok(),
+            _export_lease: export_lease,
+            export_group,
             store: self.store.clone(),
             agent: self.agent.clone(),
             initialized: Some(Arc::clone(&self.task)),
@@ -584,6 +630,12 @@ impl CacheSession {
             RESTORE_HARDLINK_ENV.into(),
             if self.restore_hardlink { "1" } else { "0" }.into(),
         );
+        // Always stated, like the rest: a value removed here would still be
+        // inherited from the environment the build was started in.
+        environment.insert(
+            crate::build_server::SERVERS_ENV.into(),
+            self.build_servers.join(","),
+        );
         environment.insert(
             STORE_HARDLINK_ENV.into(),
             if self.store_hardlink { "1" } else { "0" }.into(),
@@ -663,10 +715,11 @@ impl CacheSession {
             // do for compilers. Do this before injecting compiler shims: if
             // installing the CMake adapter fails, leave native builds plain
             // rather than exposing an unstable compiler identity to CMake.
-            match cmake::environment(&self.cmake_shims_dir, shims, environment) {
+            match cmake::environment(&self.native_shims, shims, environment) {
                 Ok(cmake_environment) => {
                     self.begin_cc(environment);
                     environment.extend(cmake_environment);
+                    environment.extend(self.native_shims.environment());
                 }
                 Err(error) => warn!("native compiler caching is unavailable: {error:#}"),
             }
@@ -772,6 +825,8 @@ impl CacheSession {
         {
             warn!("this checkout was not recorded as a cache root: {error}");
         }
+        let (export_group, export_lease) =
+            export_run_lease(&self.store, std::env::var(CACHE_EXPORT_GROUP_ENV).ok());
         let (protocol_build, action_run) =
             match self.agent.begin_task_on_prediction(&identity).await {
                 Ok(run) => (
@@ -781,7 +836,8 @@ impl CacheSession {
                         run,
                         identity: identity.clone(),
                         workspace_root: project_root.to_path_buf(),
-                        export_group: std::env::var(CACHE_EXPORT_GROUP_ENV).ok(),
+                        _export_lease: export_lease,
+                        export_group,
                         store: self.store.clone(),
                         agent: self.agent.clone(),
                         initialized: None,
@@ -854,9 +910,12 @@ impl CacheSession {
         arguments: &mut Vec<OsString>,
         environment: &mut BTreeMap<String, String>,
     ) {
-        if let Err(error) =
-            cmake::exec_arguments(&self.cmake_shims_dir, program, arguments, environment)
-        {
+        if let Err(error) = cmake::exec_arguments(
+            &self.native_shims.installation,
+            program,
+            arguments,
+            environment,
+        ) {
             warn!("CMake compiler launchers are unavailable: {error:#}");
         }
     }
@@ -896,6 +955,19 @@ impl CacheSession {
                 .and_then(|served| served),
             None => Ok(()),
         };
+        // With the shims gone, nothing is waiting for the predictions. The load
+        // still has to be stopped and joined here: left to outlive the runtime,
+        // its remote lookup cannot read files and reports the token file as
+        // unreadable.
+        let load = self.manifest_load.lock().unwrap().take();
+        if let Some(load) = load {
+            load.abort();
+            if let Err(error) = load.await
+                && !error.is_cancelled()
+            {
+                warn!("the build action manifest load failed: {error}");
+            }
+        }
         self.agent.cancel_prefetches().await;
         // Cancelling first hands the queue the transfer budget the abandoned
         // downloads were holding.
@@ -1122,9 +1194,32 @@ pub struct ActionRun {
     identity: String,
     workspace_root: PathBuf,
     export_group: Option<String>,
+    /// Keeps a short disk from evicting this build's results before the
+    /// receipt that names them is written. Dropped with the run, after
+    /// `commit` has recorded that receipt.
+    _export_lease: Option<crate::store::ExportRunLease>,
     store: PathBuf,
     agent: CacheAgent,
     initialized: Option<Arc<SessionTask>>,
+}
+
+/// Keep grouped receipts and their leases together. If the build is not
+/// protected from low-disk collection, it can still run and keep its ordinary
+/// receipt, but must not promise its results are available for grouped export.
+fn export_run_lease(
+    store: &Path,
+    export_group: Option<String>,
+) -> (Option<String>, Option<crate::store::ExportRunLease>) {
+    let Some(group) = export_group else {
+        return (None, None);
+    };
+    match crate::store::lease_export_run(store) {
+        Ok(lease) => (Some(group), Some(lease)),
+        Err(error) => {
+            warn!("this build will not be recorded for export group {group:?}: {error:#}");
+            (None, None)
+        }
+    }
 }
 
 impl ActionRun {
@@ -2698,6 +2793,15 @@ pub(crate) fn eager_incremental_requested() -> bool {
 /// meaningful in eager mode.
 pub(crate) fn shared_incremental_requested() -> bool {
     std::env::var_os(SHARED_INCREMENTAL_ENV).is_some_and(|value| value == "1")
+}
+
+/// Whether a learned build compiles a workspace unit with private state from
+/// its first compilation and stores that result, so the unit's first edit
+/// finds state to start from. Nothing is packed or fetched: the stored result
+/// is the outputs alone, under the key a result compiled with state has. An
+/// edited unit stays private, as learned reuse keeps it.
+pub(crate) fn baseline_incremental_requested() -> bool {
+    std::env::var_os(BASELINE_INCREMENTAL_ENV).is_some_and(|value| value == "1")
 }
 
 /// Whether a build sharing incremental state packs the state it compiles,

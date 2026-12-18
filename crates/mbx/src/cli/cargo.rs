@@ -262,6 +262,11 @@ fn cargo_with_settings_bypass_log_and_roots(
         && !incremental
         && !config.verify
         && !eager_incremental;
+    // A learned build seeds each workspace unit's state on its first
+    // compilation and stores that result. `shared_incremental = false` asks
+    // that nothing compiled with state is stored, which leaves learned reuse
+    // as it was: no state until a unit's first edit.
+    let baseline_incremental = learned_incremental && config.shared_incremental != Some(false);
     let config = &config;
 
     // Cargo's intermediate directory usually lies outside the target, where
@@ -596,7 +601,7 @@ fn cargo_with_settings_bypass_log_and_roots(
             config,
             cargo_jobs,
             settings.events_max_size,
-            settings.retention.min_free,
+            settings.retention.sweep_triggers(),
         )
             .await
         {
@@ -666,6 +671,12 @@ fn cargo_with_settings_bypass_log_and_roots(
             )
             .await;
         route_primary_fix_units_through_the_shim(&expanded, &mut environment);
+        // The session has recorded a `--config` workspace wrapper. Cargo adds
+        // it from its own arguments, and exporting it here would also wrap the
+        // builds that tests and build scripts start.
+        if wrapper_config.workspace_from_cli {
+            environment.remove("RUSTC_WORKSPACE_WRAPPER");
+        }
         // Clear inherited selections, including when this build uses the system linker.
         environment.insert(session::MANAGED_LINKER_ENV.into(), String::new());
         environment.insert(session::MANAGED_TARGET_LINKERS_ENV.into(), String::new());
@@ -693,6 +704,10 @@ fn cargo_with_settings_bypass_log_and_roots(
         environment.insert(
             session::PACK_INCREMENTAL_ENV.into(),
             if pack_incremental { "1" } else { "0" }.into(),
+        );
+        environment.insert(
+            session::BASELINE_INCREMENTAL_ENV.into(),
+            if baseline_incremental { "1" } else { "0" }.into(),
         );
         // Always stated, so a nested session's shims never answer an outer
         // session's request, nor this one's an inner session's.
@@ -934,9 +949,8 @@ fn nextest_compiles(arguments: &[String]) -> bool {
 /// from the arguments as typed, so neither describes such a build.
 pub(super) fn moves_the_build(typed: &[String], expanded: &[String]) -> bool {
     fn count(arguments: &[String]) -> usize {
-        arguments
+        mbx_cache_cargo::cargo_arguments(arguments)
             .iter()
-            .take_while(|argument| *argument != "--")
             .filter(|argument| {
                 ["--target-dir", "--manifest-path", "--directory", "--config"]
                     .iter()
@@ -1063,9 +1077,8 @@ pub(super) fn check_lane(
 
 /// A `--target-dir` among the arguments meant for Cargo.
 pub(super) fn target_dir_named_in(arguments: &[String]) -> bool {
-    arguments
+    mbx_cache_cargo::cargo_arguments(arguments)
         .iter()
-        .take_while(|argument| *argument != "--")
         .any(|argument| argument == "--target-dir" || argument.starts_with("--target-dir="))
 }
 
@@ -1093,7 +1106,7 @@ pub(super) fn build_dir_configured(working_dir: &Path, arguments: &[String]) -> 
 /// arguments meant for the program.
 pub(super) fn invocation_dir(working_dir: &Path, arguments: &[String]) -> PathBuf {
     let mut directory = working_dir.to_path_buf();
-    let mut arguments = arguments.iter().take_while(|argument| *argument != "--");
+    let mut arguments = mbx_cache_cargo::cargo_arguments(arguments).iter();
     while let Some(argument) = arguments.next() {
         let moved = if argument == "-C" || argument == "--directory" {
             arguments.next().map(String::as_str)
@@ -1113,7 +1126,7 @@ pub(super) fn invocation_dir(working_dir: &Path, arguments: &[String]) -> PathBu
 
 /// A `--config` that mentions the build directory, or names a file that could.
 pub(super) fn build_dir_named_in(arguments: &[String]) -> bool {
-    let mut arguments = arguments.iter().take_while(|argument| *argument != "--");
+    let mut arguments = mbx_cache_cargo::cargo_arguments(arguments).iter();
     while let Some(argument) = arguments.next() {
         let value = match argument.strip_prefix("--config=") {
             Some(value) => value,
@@ -1527,9 +1540,8 @@ pub(super) fn manage_existing_target(
 
 pub(super) fn cargo_help_requested(arguments: &[String]) -> bool {
     arguments.first().is_some_and(|argument| argument == "help")
-        || arguments
+        || mbx_cache_cargo::cargo_arguments(arguments)
             .iter()
-            .take_while(|argument| *argument != "--")
             .any(|argument| argument == "--help" || argument == "-h")
 }
 
@@ -1600,8 +1612,10 @@ pub(super) fn configured_build_targets_with(
 /// a `+toolchain` argument and to a compiler Cargo's configuration names
 /// (`build.rustc`): the injected RUSTC would override either.
 fn selected_compiler(cargo: &std::ffi::OsStr, arguments: &[String]) -> Option<PathBuf> {
-    let before_program = || arguments.iter().take_while(|argument| *argument != "--");
-    if before_program().any(|argument| argument.starts_with('+')) {
+    if mbx_cache_cargo::cargo_arguments(arguments)
+        .iter()
+        .any(|argument| argument.starts_with('+'))
+    {
         return None;
     }
     let rustc = compiler_for_cargo(Path::new(cargo), |name| std::env::var_os(name))?;
@@ -1620,7 +1634,7 @@ pub(super) fn build_rustc_configured(working_dir: &Path, arguments: &[String]) -
                 .and_then(toml::Value::as_table)
                 .is_some_and(|build| build.contains_key("rustc"))
     };
-    let mut remaining = arguments.iter().take_while(|argument| *argument != "--");
+    let mut remaining = mbx_cache_cargo::cargo_arguments(arguments).iter();
     while let Some(argument) = remaining.next() {
         let value = match argument.strip_prefix("--config=") {
             Some(value) => value,
@@ -1751,9 +1765,8 @@ unsafe extern "system" fn swallow_interrupt(control: u32) -> i32 {
 /// Cargo's quiet flag applies to mbx's build summary as well as Cargo's own
 /// progress. Arguments after `--` belong to rustc or the program being run.
 pub(super) fn cargo_is_quiet(arguments: &[String]) -> bool {
-    arguments
+    mbx_cache_cargo::cargo_arguments(arguments)
         .iter()
-        .take_while(|argument| argument.as_str() != "--")
         .any(|argument| matches!(argument.as_str(), "-q" | "--quiet"))
 }
 
@@ -2053,14 +2066,12 @@ pub(super) fn cargo_job_limit_with(
     logical_cpus: u64,
 ) -> Option<u64> {
     let nextest = super::launch::cargo_subcommand(arguments) == Some("nextest");
+    let arguments = mbx_cache_cargo::cargo_arguments(arguments);
     let mut cli_value = None;
     let mut cli_seen = false;
     let mut index = 0;
     while index < arguments.len() {
         let argument = &arguments[index];
-        if argument == "--" {
-            break;
-        }
         let value = if nextest {
             if argument == "--build-jobs" {
                 index += 1;

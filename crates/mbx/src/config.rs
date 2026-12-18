@@ -99,6 +99,33 @@ const MIN_FREE: ScaledBudget = ScaledBudget {
     fallback: 5 * GIB,
 };
 
+/// The largest part of a disk the default free-space minimum asks for, as a
+/// divisor of its size.
+///
+/// The floor above is more than a small cache volume or tmpfs holds at all. A
+/// disk can never have more free space than its size, so a minimum at or past
+/// that size leaves it short for good, and every sweep then empties the store
+/// a build has just filled. A quarter is what the floor already is of a 20 GiB
+/// disk, so only disks smaller than that get a lower minimum.
+const MIN_FREE_DISK_DIVISOR: u64 = 4;
+
+/// The default `gc.max_growth_size`, as a divisor of the action-store budget.
+///
+/// The budgets are what collection aims for, so what the cache may add to its
+/// disks between two sweeps is sized from one of them. The store's is the one
+/// that is always set, and a tenth of it keeps the overshoot small beside it.
+const MAX_GROWTH_BUDGET_DIVISOR: u64 = 10;
+
+/// The least the default `gc.max_growth_size` is. One clean build of a large
+/// workspace writes a few gigabytes, and a small store budget must not turn
+/// each of those into a sweep.
+const MAX_GROWTH_FLOOR: u64 = 5 * GIB;
+
+/// `gc.max_growth_size` when it is not set, for a store budget of `max_bytes`.
+fn default_max_growth(max_bytes: u64) -> u64 {
+    (max_bytes / MAX_GROWTH_BUDGET_DIVISOR).max(MAX_GROWTH_FLOOR)
+}
+
 impl ScaledBudget {
     fn resolve(self, disk_total_bytes: Option<u64>) -> u64 {
         let Some(total) = disk_total_bytes.filter(|total| *total > 0) else {
@@ -216,8 +243,10 @@ pub(crate) struct RawConfig {
     /// and compiles from it. A hit restores the outputs only, and the state is
     /// never downloaded unless a compile needs it. State recorded at another
     /// workspace path is not used. A state that cannot be used never fails the
-    /// build. Off under `MBX_VERIFY`. This may also be set in workspace
-    /// `.mbx.toml`; the environment variable wins.
+    /// build. Off under `MBX_VERIFY`. Outside CI, `false` also keeps
+    /// `learned_incremental` from compiling a workspace crate with state the
+    /// first time, so nothing compiled with state is stored. This may also be
+    /// set in workspace `.mbx.toml`; the environment variable wins.
     #[usage(env = "MBX_SHARED_INCREMENTAL")]
     shared_incremental: Option<bool>,
     /// Read the parts of the compiler a build uses into memory in the background.
@@ -233,12 +262,14 @@ pub(crate) struct RawConfig {
     /// new record there is given at most three seconds after the build.
     #[usage(env = "MBX_COMPILER_WARM")]
     compiler_warm: Option<bool>,
-    /// Use private incremental state for crates whose sources keep changing.
+    /// Use private incremental state for workspace crates and for crates
+    /// whose sources keep changing.
     ///
-    /// A workspace crate qualifies on its first source edit; any other crate
-    /// after three consecutive misses with changed sources. A qualifying
-    /// crate's outputs, and those of crates that link them, stay out of the
-    /// shared cache. Off in CI (`CI` set to `1`, `true`, or `yes`), while
+    /// A workspace crate compiles with state the first time a checkout
+    /// compiles it, and that result is stored without the state. From its
+    /// first source edit, its outputs and those of crates that link them stay
+    /// out of the shared cache. Any other crate keeps state after three
+    /// consecutive misses with changed sources. Off in CI (`CI` set to `1`, `true`, or `yes`), while
     /// `incremental` or `eager_incremental` is in effect, and for compilations
     /// selected for verification by `MBX_VERIFY` or `verify_sample_rate`.
     /// Not used for compiles that use LTO or are optimized at any opt-level
@@ -301,6 +332,30 @@ pub(crate) struct RawConfig {
     /// always restored as writable files of their own.
     #[usage(env = "MBX_RESTORE_HARDLINK", default = true)]
     restore_hardlink: bool,
+    /// Machines that compile for this one when all of its own slots are taken.
+    ///
+    /// Each entry is an SSH destination, as in `["buildbox", "me@10.0.0.2"]`.
+    /// None by default. A compilation that would have to wait for a
+    /// scheduler slot here is offered to each server in order, and runs on the
+    /// first with a slot free there; otherwise it waits here as before. A
+    /// build on a machine with free slots never uses a server.
+    ///
+    /// mbx runs `ssh <server> mbx build-server` and sends the files the
+    /// compilation reads, each of them once. The server must accept this
+    /// machine's SSH key without a prompt, have `mbx` on the `PATH` of an SSH
+    /// command, have `bwrap` (bubblewrap) installed, run Linux on the same CPU
+    /// architecture, and have the same Rust toolchain installed with rustup.
+    /// This machine must run Linux too.
+    /// A server that is unreachable, busy, or lacks the toolchain is skipped
+    /// and the compilation runs here, so a server can never fail a build.
+    ///
+    /// Only library crates that Cargo downloaded, from a registry or a git
+    /// repository, are sent: a project's dependencies, in any profile. The
+    /// workspace's own crates, binaries, tests, proc macros, build scripts,
+    /// and Clippy runs compile here. The scheduler must be enabled
+    /// (`scheduler.enabled`).
+    #[usage(env = "MBX_BUILD_SERVERS", parse = "list_by_comma")]
+    build_servers: Option<Vec<String>>,
     /// Store compiler outputs by hard link when the filesystem cannot clone them.
     ///
     /// On by default in CI (`CI` or `GITHUB_ACTIONS` set to `1`, `true`, or
@@ -352,10 +407,12 @@ pub(crate) struct RawConfig {
     /// set in workspace `.mbx.toml`; the environment variable wins.
     #[usage(env = "MBX_CC", default = true)]
     cc: bool,
-    /// Store C objects that embed absolute paths under checkout-specific keys.
+    /// Store C objects that embed a path of the checkout under checkout-specific keys.
     ///
     /// Disable for disposable worktrees to avoid storing objects that cannot be
-    /// reused at another path. Existing entries may still be restored.
+    /// reused at another path. Existing entries may still be restored. Objects
+    /// that embed only paths outside the checkout, such as a registry source,
+    /// are stored either way: other checkouts reuse them.
     #[usage(env = "MBX_CC_STORE_PATH_SPECIFIC", default = true)]
     cc_store_path_specific: bool,
     /// Set `ZERO_AR_DATE` for build scripts so native archives omit a timestamp.
@@ -794,7 +851,7 @@ struct RawGc {
     /// stay, so the disk can remain short.
     #[usage(
         env = "MBX_GC_MIN_FREE_SIZE",
-        default_note = "10% of each disk, from 5 GiB to 50 GiB"
+        default_note = "10% of each disk, from 5 GiB to 50 GiB, and at most a quarter of the disk"
     )]
     min_free_size: Option<String>,
     /// Free space a build leaves on the cache disk when it stores results, or
@@ -812,12 +869,39 @@ struct RawGc {
     /// left.
     #[usage(env = "MBX_GC_STORE_RESERVE_SIZE", default = "2GiB")]
     store_reserve_size: String,
-    /// Minimum interval between automatic sweeps while the disks have room.
+    /// Minimum interval between automatic sweeps while the disks have room
+    /// and the cache has not grown past `gc.max_growth_size`.
     ///
-    /// While a disk is short of `gc.min_free_size`, the interval is capped at
-    /// five minutes, so sweeps can run that often even when this is longer.
+    /// While a disk is short of `gc.min_free_size`, or has lost more than
+    /// `gc.max_growth_size` of free space since the last collection, the
+    /// interval is capped at five minutes, so sweeps can run that often even
+    /// when this is longer.
     #[usage(env = "MBX_GC_INTERVAL", default = "1h", ty = "duration")]
     interval: String,
+    /// Free space the disks that hold the cache directory and managed targets
+    /// may lose after a collection before the next automatic sweep is brought
+    /// forward, or `"none"`.
+    ///
+    /// Several builds at once can grow the cache far past its budgets inside
+    /// one `gc.interval`. Each automatic sweep and each `mbx gc` records how
+    /// much space those disks have free when it finishes. Once they have this
+    /// much less, the wait for the next automatic sweep is capped at five
+    /// minutes, the same as below `gc.min_free_size`, and a compilation that
+    /// misses the cache can start it before its build ends. That sweep
+    /// collects to the usual budgets and no further.
+    ///
+    /// The measure is free space, not the cache's own size: it counts managed
+    /// targets, incremental state, and the action store alike, but also
+    /// anything else written to those disks, and it misses growth that only
+    /// refills space freed since the last collection. Outputs that share
+    /// their bytes with the store by hard link or clone take no space and are
+    /// not counted. `"none"` leaves sweeps to `gc.interval` and
+    /// `gc.min_free_size`.
+    #[usage(
+        env = "MBX_GC_MAX_GROWTH_SIZE",
+        default_note = "10% of `gc.max_size`, at least 5 GiB"
+    )]
+    max_growth_size: Option<String>,
 }
 
 #[derive(Debug, usage_rs::Config)]
@@ -825,10 +909,12 @@ struct RawGc {
 struct RawHttp {
     /// Connect timeout, and how long a remote cache request may wait for data.
     ///
-    /// A response must begin within this time of its request starting, so an
-    /// upload's whole body has to be sent within it. After that, the clock
-    /// restarts whenever response bytes arrive: a long download keeps going
-    /// while data flows and fails only after this long with none.
+    /// A response must begin within this time of its request starting. After
+    /// that, the clock restarts whenever response bytes arrive: a long
+    /// download keeps going while data flows and fails only after this long
+    /// with none. Blob uploads work the same way in the other direction: they
+    /// may take any length of time while the server keeps accepting data, and
+    /// fail after this long without it accepting more or answering.
     /// `http.download_timeout` caps a whole blob download, retries included.
     /// A connection to a remote cache gets a tenth less than this to open, and
     /// at most one second less, so that one which never opens is reported as a
@@ -841,21 +927,21 @@ struct RawHttp {
     /// It also caps each whole request mbx makes to download a managed linker.
     #[usage(env = "MBX_HTTP_DOWNLOAD_TIMEOUT", default = "10m", ty = "duration")]
     download_timeout: String,
-    /// Wall-clock time a build may lose to failed reads from a cache server.
+    /// Wall-clock time a build may lose to failed reads from the remote cache.
     ///
     /// Once it is spent, the build stops reading from the remote and compiles
-    /// instead. `0` keeps reading however long it takes. Has no effect on an
-    /// `s3://` remote.
+    /// instead. `0` keeps reading however long it takes. Applies to cache
+    /// servers and `s3://` remotes alike.
     #[usage(env = "MBX_HTTP_READ_STALL_BUDGET", default = "90s", ty = "duration")]
     read_stall_budget: String,
-    /// Wall-clock time a build may lose to failed uploads to a cache server.
+    /// Wall-clock time a build may lose to failed uploads to the remote cache.
     ///
     /// Each failed attempt (a timeout, a refused connection, a 5xx) counts
     /// against it, including the attempts of uploads already in flight. Once it
     /// is spent, the build stops uploading and finishes without the remote, so
-    /// a server that is down costs about one timeout instead of one per
-    /// uploaded object. `0` keeps uploading however long it takes. Has no
-    /// effect on an `s3://` remote.
+    /// a remote that is down costs about one timeout instead of one per
+    /// uploaded object. `0` keeps uploading however long it takes. Applies to
+    /// cache servers and `s3://` remotes alike.
     #[usage(env = "MBX_HTTP_WRITE_STALL_BUDGET", default = "30s", ty = "duration")]
     write_stall_budget: String,
     /// How many times to retry a remote cache request after a transient failure.
@@ -906,6 +992,9 @@ pub struct Config {
     /// filesystem without clone support it is the only alternative to writing
     /// every restored byte.
     pub restore_hardlink: bool,
+    /// SSH destinations of the machines that take compilations this one would
+    /// have to queue, in the order they are asked.
+    pub build_servers: Vec<String>,
     /// Store fresh compiler outputs by hard link where the filesystem cannot
     /// clone them. `None` follows CI detection; see
     /// [`Config::store_hardlink_enabled`].
@@ -1007,6 +1096,7 @@ impl Config {
             compiler_warm: None,
             share_out_dir: false,
             restore_hardlink: true,
+            build_servers: Vec::new(),
             store_hardlink: None,
             share_workspace_root: false,
             build_script_execution: false,
@@ -1192,9 +1282,20 @@ pub(crate) struct RetentionSettings {
     /// Free space below which a sweep collects past the budgets above;
     /// `None` never does.
     pub min_free: Option<MinFree>,
+    /// Free space the cache's disks may lose after a collection before the
+    /// next automatic sweep is brought forward; `None` waits for the interval.
+    pub max_growth_bytes: Option<u64>,
 }
 
 impl RetentionSettings {
+    /// What brings an automatic sweep forward of `gc.interval`.
+    pub(crate) fn sweep_triggers(&self) -> SweepTriggers {
+        SweepTriggers {
+            min_free: self.min_free,
+            max_growth_bytes: self.max_growth_bytes,
+        }
+    }
+
     /// The units collection removes from a managed target ahead of their age.
     pub(crate) fn target_early_removal(&self) -> crate::target::EarlyRemoval {
         crate::target::EarlyRemoval {
@@ -1216,10 +1317,24 @@ pub(crate) enum MinFree {
 impl MinFree {
     pub(crate) fn bytes(self, disk_total_bytes: u64) -> u64 {
         match self {
-            Self::ShareOfDisk => MIN_FREE.resolve(Some(disk_total_bytes)),
+            Self::ShareOfDisk => MIN_FREE
+                .resolve(Some(disk_total_bytes))
+                .min(disk_total_bytes / MIN_FREE_DISK_DIVISOR),
+            // A configured size stands whatever the disk holds: the user chose it.
             Self::Bytes(bytes) => bytes,
         }
     }
+}
+
+/// What brings an automatic sweep forward of `gc.interval`: the two disk
+/// measurements a build, and each of its compiler shims, checks.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct SweepTriggers {
+    /// `gc.min_free_size`: a disk with less free space than this is short.
+    pub min_free: Option<MinFree>,
+    /// `gc.max_growth_size`: the free space the disks may lose after a
+    /// collection.
+    pub max_growth_bytes: Option<u64>,
 }
 
 /// The declared default of `events_max_size`.
@@ -1382,6 +1497,8 @@ impl Default for RetentionSettings {
             // Off, unlike the configured default: whether a disk is short
             // depends on the machine a test happens to run on.
             min_free: None,
+            // Off for the same reason: so does how much its disk has filled.
+            max_growth_bytes: None,
         }
     }
 }
@@ -1587,6 +1704,9 @@ impl Config {
         let target_disk = (total_budget.is_none() && target_budget.is_none())
             .then(|| measure_disk(&target_root))
             .flatten();
+        let max_store_bytes = store_budget
+            .or(total_budget)
+            .unwrap_or_else(|| STORE_BUDGET.resolve(store_disk));
         let retention = RetentionSettings {
             target_max_bytes: target_budget.unwrap_or_else(|| {
                 total_budget
@@ -1635,6 +1755,12 @@ impl Config {
                     .wrap_err(Invalid("gc.min_free_size"))?
                     .map(MinFree::Bytes),
             },
+            max_growth_bytes: match raw.gc.max_growth_size.as_deref() {
+                None => Some(default_max_growth(max_store_bytes)),
+                Some(value) => {
+                    parse_optional_byte_size(value).wrap_err(Invalid("gc.max_growth_size"))?
+                }
+            },
         };
         let mode = raw.remote.mode.parse().wrap_err(Invalid("remote.mode"))?;
         let s3_conditional_writes = raw
@@ -1654,9 +1780,7 @@ impl Config {
         };
         let gc = GcSettings {
             auto: raw.gc.auto,
-            max_bytes: store_budget
-                .or(total_budget)
-                .unwrap_or_else(|| STORE_BUDGET.resolve(store_disk)),
+            max_bytes: max_store_bytes,
             interval: parse_duration(&raw.gc.interval).wrap_err(Invalid("gc.interval"))?,
             store_reserve: parse_optional_byte_size(&raw.gc.store_reserve_size)
                 .wrap_err(Invalid("gc.store_reserve_size"))?,
@@ -1709,6 +1833,17 @@ impl Config {
             suspend: raw.scheduler.suspend,
             cgroup_root: raw.scheduler.cgroup_root,
         };
+        // Checked here rather than when a build picks its linker, so
+        // `mbx settings set` refuses a selector no build could use.
+        crate::managed_linker::validate_selector(&raw.linker.default)
+            .wrap_err(Invalid("linker.default"))?;
+        let linker_profiles = raw.linker.profiles.unwrap_or_default();
+        for (profile, selections) in &linker_profiles {
+            for (target, selection) in selections {
+                crate::managed_linker::validate_selector(selection)
+                    .wrap_err_with(|| format!("invalid linker.profiles.{profile}.{target}"))?;
+            }
+        }
         let config = Self {
             cache_dir,
             shims_dir,
@@ -1717,7 +1852,7 @@ impl Config {
             scheduler,
             linker: LinkerSettings {
                 default: raw.linker.default,
-                profiles: raw.linker.profiles.unwrap_or_default(),
+                profiles: linker_profiles,
             },
             stats_report: raw.stats_report,
             verify: raw.verify,
@@ -1733,6 +1868,13 @@ impl Config {
             compiler_warm: raw.compiler_warm,
             share_out_dir: raw.share_out_dir,
             restore_hardlink: raw.restore_hardlink,
+            build_servers: raw
+                .build_servers
+                .unwrap_or_default()
+                .into_iter()
+                .map(|server| server.trim().to_owned())
+                .filter(|server| !server.is_empty())
+                .collect(),
             store_hardlink: raw.store_hardlink,
             share_workspace_root: raw.share_workspace_root,
             build_script_execution: raw.build_script_execution,
@@ -2797,6 +2939,11 @@ mod tests {
             "a combined budget stays opt-in"
         );
         assert_eq!(retention.min_free, Some(MinFree::ShareOfDisk));
+        assert_eq!(
+            retention.max_growth_bytes,
+            Some(5 * GIB),
+            "a tenth of the 20GiB store budget is under the floor"
+        );
     }
 
     #[test]
@@ -2806,6 +2953,33 @@ mod tests {
         assert_eq!(share.bytes(256 * GIB), 25 * GIB);
         assert_eq!(share.bytes(4_096 * GIB), 50 * GIB, "the ceiling");
         assert_eq!(MinFree::Bytes(GIB).bytes(4_096 * GIB), GIB);
+    }
+
+    #[test]
+    fn the_default_free_space_minimum_fits_a_disk_smaller_than_its_floor() {
+        let share = MinFree::ShareOfDisk;
+        assert_eq!(
+            share.bytes(4 * GIB),
+            GIB,
+            "a 4 GiB cache volume can never have 5 GiB free"
+        );
+        assert_eq!(share.bytes(16 * GIB), 4 * GIB);
+        assert_eq!(
+            share.bytes(20 * GIB),
+            5 * GIB,
+            "the floor stands from 20 GiB up"
+        );
+        for total in [1, 4_096, GIB, 4 * GIB, 5 * GIB, 6 * GIB, 19 * GIB] {
+            assert!(
+                share.bytes(total) < total,
+                "a {total}-byte disk must be able to meet its own minimum"
+            );
+        }
+        assert_eq!(
+            MinFree::Bytes(5 * GIB).bytes(4 * GIB),
+            5 * GIB,
+            "a configured size stands"
+        );
     }
 
     #[test]
@@ -2820,6 +2994,58 @@ mod tests {
         assert!(
             format!("{error:#}").contains("gc.min_free_size"),
             "{error:#}"
+        );
+    }
+
+    #[test]
+    fn the_growth_limit_follows_the_store_budget_and_can_be_set_or_turned_off() {
+        assert_eq!(default_max_growth(300 * GIB), 30 * GIB);
+        assert_eq!(default_max_growth(50 * GIB), 5 * GIB);
+        assert_eq!(default_max_growth(GIB), 5 * GIB, "the floor");
+
+        let (config, retention) =
+            configured_retention(None, &[("MBX_GC_MAX_SIZE", "300GiB")]).unwrap();
+        assert_eq!(config.gc.max_bytes, 300 * GIB);
+        assert_eq!(retention.max_growth_bytes, Some(30 * GIB));
+        // A combined budget is the store's when the store has none of its own.
+        let (_, retention) =
+            configured_retention(Some("[gc]\nmax_total_size = \"100GiB\""), &[]).unwrap();
+        assert_eq!(retention.max_growth_bytes, Some(10 * GIB));
+
+        let (_, retention) = configured_retention(
+            None,
+            &[
+                ("MBX_GC_MAX_SIZE", "300GiB"),
+                ("MBX_GC_MAX_GROWTH_SIZE", "8GiB"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(retention.max_growth_bytes, Some(8 * GIB));
+        let (_, retention) =
+            configured_retention(Some("[gc]\nmax_growth_size = \"2GiB\""), &[]).unwrap();
+        assert_eq!(retention.max_growth_bytes, Some(2 * GIB));
+        let (_, retention) =
+            configured_retention(Some("[gc]\nmax_growth_size = \"none\""), &[]).unwrap();
+        assert_eq!(retention.max_growth_bytes, None);
+        let (_, retention) =
+            configured_retention(None, &[("MBX_GC_MAX_GROWTH_SIZE", "none")]).unwrap();
+        assert_eq!(retention.max_growth_bytes, None);
+        // The free-space minimum is a separate setting.
+        let (_, retention) =
+            configured_retention(Some("[gc]\nmin_free_size = \"none\""), &[]).unwrap();
+        assert_eq!(retention.max_growth_bytes, Some(5 * GIB));
+
+        let error = configured_retention(None, &[("MBX_GC_MAX_GROWTH_SIZE", "lots")]).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("gc.max_growth_size"),
+            "{error:#}"
+        );
+        assert_eq!(
+            retention.sweep_triggers(),
+            SweepTriggers {
+                min_free: None,
+                max_growth_bytes: Some(5 * GIB),
+            }
         );
     }
 
@@ -3578,6 +3804,26 @@ default = "rust-lld"
     }
 
     #[test]
+    fn linker_selectors_are_checked_when_the_configuration_loads() {
+        let refused = |file| format!("{:#}", configured(Some(file), &[]).unwrap_err());
+        assert_eq!(
+            refused("[linker]\ndefault = \"__invalid__\""),
+            "invalid linker.default: unknown linker selector `__invalid__`; use system, rust-lld, path:<executable>, or mold|wild@<version>"
+        );
+        assert_eq!(
+            refused("[linker]\ndefault = \"mold@latest\""),
+            "invalid linker.default: managed linker `mold` must name an exact version"
+        );
+        assert_eq!(
+            refused("[linker.profiles.release]\nx86_64-unknown-linux-gnu = \"mold\""),
+            "invalid linker.profiles.release.x86_64-unknown-linux-gnu: unknown linker selector `mold`; use system, rust-lld, path:<executable>, or mold|wild@<version>"
+        );
+        // The global file belongs to the user, so it may name an executable.
+        let config = configured(Some("[linker]\ndefault = \"path:/opt/bin/ld\""), &[]).unwrap();
+        assert_eq!(config.linker.default, "path:/opt/bin/ld");
+    }
+
+    #[test]
     fn workspace_linker_policy_overrides_the_global_selection() {
         let directory = tempfile::tempdir().unwrap();
         std::fs::write(
@@ -4043,6 +4289,8 @@ default = "rust-lld"
         assert!(spec.contains(r#"file "<config directory>/mbx/config.toml""#));
         assert!(spec.contains(r#"env "MBX_GC_MAX_SIZE""#));
         assert!(spec.contains(r#"prop "gc.max_size""#));
+        assert!(spec.contains(r#"env "MBX_GC_MAX_GROWTH_SIZE""#));
+        assert!(spec.contains("10% of `gc.max_size`, at least 5 GiB"));
         assert!(spec.contains(r#"prop "target.max_size""#));
         assert!(spec.contains(r#"env "MBX_TARGET_MAX_AGE""#));
         assert!(spec.contains(r#"default="30d""#));

@@ -8,13 +8,15 @@ Drop-When: Upstream mbx stores S3 blobs compressed and skips create-only writes 
 ---
  crates/mbx-cache-core/Cargo.toml             |    2 
  crates/mbx-cache-core/src/agent_tests.rs     |    2 
- crates/mbx-cache-core/src/remote_s3.rs       |  113 +++++++++++++++++----
- crates/mbx-cache-core/src/remote_s3_tests.rs |  142 +++++++++++++++++++++-----
- docs/remote-cache.md                         |   11 ++
- 5 files changed, 217 insertions(+), 53 deletions(-)
+ crates/mbx-cache-core/src/remote_s3.rs       |  128 ++++++++--
+ crates/mbx-cache-core/src/remote_s3_tests.rs |  325 +++++++++++++++++++++++---
+ crates/mbx-cache-core/src/upload_timer.rs    |    4 
+ crates/mbx/tests/doctor.rs                   |    2 
+ docs/remote-cache.md                         |   11 +
+ 7 files changed, 410 insertions(+), 64 deletions(-)
 
 diff --git a/crates/mbx-cache-core/Cargo.toml b/crates/mbx-cache-core/Cargo.toml
-index 3a01f4874b5d46328bec15a318330106937d62d6..7bb1e7ac40eea1a3a541e8d1e8c1845b8fb3f759 100644
+index b81547b4e905bf54bada8813d7f27b63620e9526..1a0dc4ce3d95524c16b3dca349b406313b8f548e 100644
 --- a/crates/mbx-cache-core/Cargo.toml
 +++ b/crates/mbx-cache-core/Cargo.toml
 @@ -46,10 +46,10 @@ tempfile = "3"
@@ -30,10 +32,10 @@ index 3a01f4874b5d46328bec15a318330106937d62d6..7bb1e7ac40eea1a3a541e8d1e8c1845b
  
  [target.'cfg(unix)'.dependencies]
 diff --git a/crates/mbx-cache-core/src/agent_tests.rs b/crates/mbx-cache-core/src/agent_tests.rs
-index 3ade772dec83ef86257a7dd47840d72e8fd178f6..27cdb95e3007988e48e5c731969241b97ef3cf46 100644
+index e1c8d1424d6fc9c31bc56d8412f0518d09c660b5..5a0d042d0a3cc1c76d3279dddab0d40d7efe6b96 100644
 --- a/crates/mbx-cache-core/src/agent_tests.rs
 +++ b/crates/mbx-cache-core/src/agent_tests.rs
-@@ -2914,7 +2914,7 @@ async fn a_store_without_conditional_writes_keeps_a_concurrent_writers_predictio
+@@ -3006,7 +3006,7 @@ async fn a_store_without_conditional_writes_keeps_a_concurrent_writers_predictio
          .unwrap();
      let (_, selector) = CacheAgent::task_manifest_selector(&task).unwrap();
      let path = format!(
@@ -43,18 +45,20 @@ index 3ade772dec83ef86257a7dd47840d72e8fd178f6..27cdb95e3007988e48e5c731969241b9
      );
      let manifest_with = |predictions: Vec<ActionPrediction>| {
 diff --git a/crates/mbx-cache-core/src/remote_s3.rs b/crates/mbx-cache-core/src/remote_s3.rs
-index 97f9b87af090e84a4cf81d9c2167d7b2c42c1723..f88eea6cf845de49de8bf66b6ea98445aca10a26 100644
+index de07ef7c3a64727c120cb9bfad5a4778a07ab555..c324eb5659b22b34cbe69bdea1040b96fd8657fd 100644
 --- a/crates/mbx-cache-core/src/remote_s3.rs
 +++ b/crates/mbx-cache-core/src/remote_s3.rs
-@@ -23,6 +23,7 @@ use crate::{
-     retry_async,
+@@ -24,7 +24,8 @@ use crate::{
+     RemoteBlobPack, TransientRequest, parse_strong_etag, quoted_etag, read_bounded_json,
+     retry_async, retry_async_within,
  };
- use eyre::{Result, bail, eyre};
+-use eyre::{Result, bail, eyre};
++use eyre::{Result, WrapErr as _, bail, eyre};
 +use futures_util::TryStreamExt;
  use log::warn;
  use reqwest::StatusCode;
  use reqwest::header::{CONTENT_LENGTH, ETAG, IF_MATCH, IF_NONE_MATCH, RETRY_AFTER};
-@@ -31,14 +32,18 @@ use std::path::Path;
+@@ -33,14 +34,18 @@ use std::path::Path;
  use std::sync::atomic::{AtomicBool, Ordering};
  use std::sync::{Arc, Mutex};
  use std::time::{Duration, Instant, SystemTime};
@@ -76,7 +80,7 @@ index 97f9b87af090e84a4cf81d9c2167d7b2c42c1723..f88eea6cf845de49de8bf66b6ea98445
  /// Object read to prove an endpoint answers, credentials work, and the bucket
  /// exists. It is never written, so a diagnostic stays read-only.
  const CONNECTIVITY_PROBE_KEY: &str = "connectivity-probe";
-@@ -498,17 +503,23 @@ impl S3RemoteCache {
+@@ -553,17 +558,23 @@ impl S3RemoteCache {
              );
          }
          let url = self.object_url(ObjectKind::Blob, digest)?;
@@ -105,7 +109,7 @@ index 97f9b87af090e84a4cf81d9c2167d7b2c42c1723..f88eea6cf845de49de8bf66b6ea98445
              if !digest.matches_bytes(&bytes)? {
                  bail!("remote cache blob failed digest verification");
              }
-@@ -530,18 +541,28 @@ impl S3RemoteCache {
+@@ -586,18 +597,26 @@ impl S3RemoteCache {
              );
          }
          let url = self.object_url(ObjectKind::Blob, digest)?;
@@ -134,15 +138,13 @@ index 97f9b87af090e84a4cf81d9c2167d7b2c42c1723..f88eea6cf845de49de8bf66b6ea98445
 +                std::pin::pin!(async_compression::tokio::bufread::ZstdDecoder::new(frame));
 +            let written = tokio::io::copy(&mut decoder.as_mut().take(digest.size + 1), &mut output)
 +                .await
-+                .map_err(|error| {
-+                    eyre!("remote cache blob is not a readable zstd frame: {error}")
-+                })?;
++                .wrap_err("remote cache blob is not a readable zstd frame")?;
 +            if written > digest.size {
 +                bail!("remote cache blob exceeded the size of its digest");
              }
              output.flush().await?;
              drop(output);
-@@ -636,6 +657,9 @@ impl S3RemoteCache {
+@@ -702,6 +721,9 @@ impl S3RemoteCache {
  
      pub(crate) async fn put_action_result(&self, result: &RemoteActionResult) -> Result<()> {
          let url = self.object_url(ObjectKind::ActionResult, &result.action)?;
@@ -150,28 +152,24 @@ index 97f9b87af090e84a4cf81d9c2167d7b2c42c1723..f88eea6cf845de49de8bf66b6ea98445
 +            return Ok(());
 +        }
          let body = serde_json::to_vec(result)?;
-         retry_async("PUT", &url, self.retries, || async {
+         retry_async_within(Some(&self.write_stall), "PUT", &url, self.retries, || {
              // Storing the same record twice is not an error: the key is its
-@@ -781,16 +805,55 @@ impl S3RemoteCache {
+@@ -864,13 +886,67 @@ impl S3RemoteCache {
      pub(crate) async fn put_blob(&self, upload: &BlobUpload) -> Result<()> {
          upload.digest.validate()?;
          let url = self.object_url(ObjectKind::Blob, &upload.digest)?;
--        retry_async("PUT", &url, self.retries, || async {
--            match &upload.source {
--                BlobSource::Bytes(bytes) => self.put_create(&url, bytes).await.map(drop),
--                BlobSource::File(file) => self.put_create_file(&url, file.path()).await,
--                BlobSource::Path(path) => self.put_create_file(&url, path).await,
+-        retry_async_within(Some(&self.write_stall), "PUT", &url, self.retries, || {
 +        if self.holds(&url).await? {
 +            return Ok(());
 +        }
 +        match &upload.source {
 +            BlobSource::Bytes(bytes) => {
 +                let frame = zstd::bulk::compress(bytes, BLOB_ZSTD_LEVEL)?;
-+                retry_async("PUT", &url, self.retries, || async {
-+                    self.put_create(&url, &frame).await.map(drop)
++                retry_async_within(Some(&self.write_stall), "PUT", &url, self.retries, || {
++                    self.write_attempt(async { self.put_create(&url, &frame).await.map(drop) })
 +                })
 +                .await
-             }
++            }
 +            BlobSource::File(file) => self.put_compressed_file(&url, file.path()).await,
 +            BlobSource::Path(path) => self.put_compressed_file(&url, path).await,
 +        }
@@ -190,33 +188,49 @@ index 97f9b87af090e84a4cf81d9c2167d7b2c42c1723..f88eea6cf845de49de8bf66b6ea98445
 +            Ok(frame)
 +        })
 +        .await??;
-+        retry_async("PUT", url, self.retries, || async {
-+            self.put_create_file(url, frame.path()).await
-         })
-         .await
-     }
- 
++        retry_async_within(Some(&self.write_stall), "PUT", url, self.retries, || {
++            self.write_attempt(async { self.put_create_file(url, frame.path()).await })
++        })
++        .await
++    }
++
 +    /// Whether the store already holds the object at `url`.
 +    ///
 +    /// Content-addressed objects never change, so one that exists needs no
 +    /// write. On R2 a `HEAD` is a Class B read at a twelfth of the price of
-+    /// the Class A `PUT` that the store would refuse with `412`. Anything
-+    /// but success, including the `403` a policy without `s3:ListBucket`
-+    /// gives for an absent key, leaves the decision to the create-only write.
++    /// the Class A `PUT` that the store would refuse with `412`. Retryable
++    /// failures (`408`, `429`, `5xx` except `501`, timeouts) are retried and
++    /// charged against the write stall budget so an unhealthy or throttled
++    /// bucket does not pay for compressing and attempting a doomed `PUT`.
++    /// Non-retryable non-success answers, including `404` and the `403` a
++    /// policy without `s3:ListBucket` gives for an absent key, leave the
++    /// decision and any error body diagnosis to the create-only write.
 +    async fn holds(&self, url: &Url) -> Result<bool> {
-+        let request = self
-+            .signed(reqwest::Method::HEAD, url, &PayloadHash::empty())
-+            .await?;
-+        Ok(self.send(request).await?.status().is_success())
-+    }
-+
-     /// Store bytes under a key that is their content address.
-     ///
-     /// Returns whether this request is what created the object; an object that
-@@ -942,6 +1005,14 @@ impl S3RemoteCache {
++        retry_async_within(Some(&self.write_stall), "HEAD", url, self.retries, || {
+             self.write_attempt(async {
+-                match &upload.source {
+-                    BlobSource::Bytes(bytes) => self.put_create(&url, bytes).await.map(drop),
+-                    BlobSource::File(file) => self.put_create_file(&url, file.path()).await,
+-                    BlobSource::Path(path) => self.put_create_file(&url, path).await,
++                let request = self
++                    .signed(reqwest::Method::HEAD, url, &PayloadHash::empty())
++                    .await?;
++                let response = self.send(request).await?;
++                if response.status().is_success() {
++                    return Ok(true);
+                 }
++                let failure = FailedRequest::read(response, self.upload_idle_timeout).await;
++                if failure.is_retryable() {
++                    return Err(failure.report("check", url));
++                }
++                Ok(false)
+             })
+         })
+         .await
+@@ -1032,6 +1108,14 @@ impl S3RemoteCache {
+     }
  }
  
- /// A concurrent conditional write, which S3 asks callers to retry.
 +/// The most bytes zstd can emit for `size` bytes of input, so a download is
 +/// cut off once it could no longer decode to its digest.
 +fn compressed_bound(size: u64) -> u64 {
@@ -225,11 +239,11 @@ index 97f9b87af090e84a4cf81d9c2167d7b2c42c1723..f88eea6cf845de49de8bf66b6ea98445
 +    })
 +}
 +
+ /// A concurrent conditional write, which S3 asks callers to retry.
  fn conditional_request_conflict(url: &Url) -> eyre::Report {
-     eyre::Report::new(TransientRequest::Other("conditional request conflict")).wrap_err(format!(
-         "a concurrent conditional write to {url} conflicted"
+     eyre::Report::new(TransientRequest::Conflict).wrap_err(format!(
 diff --git a/crates/mbx-cache-core/src/remote_s3_tests.rs b/crates/mbx-cache-core/src/remote_s3_tests.rs
-index 544006e5acd689020be16f9007d957770055e18f..ad08cde140177504b3f5eaa4acc3868dd19fd849 100644
+index ae4dd4f6cca3462660e63a906589244db84b5634..1480112373f7a801b38452802cc235b63773a30f 100644
 --- a/crates/mbx-cache-core/src/remote_s3_tests.rs
 +++ b/crates/mbx-cache-core/src/remote_s3_tests.rs
 @@ -51,7 +51,7 @@ fn test_store_with(
@@ -583,8 +597,258 @@ index 544006e5acd689020be16f9007d957770055e18f..ad08cde140177504b3f5eaa4acc3868d
              action.hash, action.size
          )
      };
+@@ -1654,7 +1738,17 @@ async fn a_slow_upload_to_a_bucket_outlasts_the_read_timeout() {
+         ..config(&mockito)
+     })
+     .unwrap();
+-    let payload = vec![7; 48 * 1024 * 1024];
++    // Incompressible bytes so the zstd frame stays above 20 MiB and paced
++    // reads genuinely outlast the 2s read timeout.
++    let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
++    let payload: Vec<u8> = (0..(28 * 1024 * 1024 / 8))
++        .flat_map(|_| {
++            state ^= state << 13;
++            state ^= state >> 7;
++            state ^= state << 17;
++            state.to_le_bytes()
++        })
++        .collect();
+     let started_at = Instant::now();
+ 
+     store
+@@ -1732,7 +1826,7 @@ async fn stops_uploading_once_failed_uploads_exhaust_the_stall_budget() {
+     let first = CacheDigest::blake3(b"first upload");
+     let second = CacheDigest::blake3(b"second upload");
+     // `expect(1)` is the assertion: once the first upload has spent the budget
+-    // the second must not reach the store.
++    // neither a HEAD lookup nor a PUT for later uploads may reach the store.
+     let request = server
+         .mock("PUT", blob_path(&first).as_str())
+         .with_status(503)
+@@ -1740,6 +1834,29 @@ async fn stops_uploading_once_failed_uploads_exhaust_the_stall_budget() {
+         .expect(1)
+         .create_async()
+         .await;
++    let second_head = server
++        .mock("HEAD", blob_path(&second).as_str())
++        .expect(0)
++        .create_async()
++        .await;
++    let action = RemoteActionResult {
++        action: CacheDigest::blake3(b"action"),
++        metadata: None,
++        output_root: None,
++        version: 1,
++    };
++    let action_head = server
++        .mock(
++            "HEAD",
++            format!(
++                "/cache-bucket/acme/v2/action-results/blake3/{}/{}",
++                action.action.hash, action.action.size
++            )
++            .as_str(),
++        )
++        .expect(0)
++        .create_async()
++        .await;
+     let mut store = test_store(&server);
+     store.set_write_stall_budget(Duration::from_nanos(1));
+     let upload = |digest: &CacheDigest, bytes: &[u8]| BlobUpload {
+@@ -1762,12 +1879,6 @@ async fn stops_uploading_once_failed_uploads_exhaust_the_stall_budget() {
+         "{error}"
+     );
+     // Action results and manifests are uploads too, and stop with the blobs.
+-    let action = RemoteActionResult {
+-        action: CacheDigest::blake3(b"action"),
+-        metadata: None,
+-        output_root: None,
+-        version: 1,
+-    };
+     let error = store
+         .put_action_result(&action)
+         .await
+@@ -1777,6 +1888,8 @@ async fn stops_uploading_once_failed_uploads_exhaust_the_stall_budget() {
+         "{error}"
+     );
+     request.assert_async().await;
++    second_head.assert_async().await;
++    action_head.assert_async().await;
+ }
+ 
+ #[tokio::test]
+@@ -1941,3 +2054,141 @@ async fn a_manifest_refresh_is_not_charged_to_the_upload_budget() {
+     assert!(!store.writes_abandoned());
+     request.assert_async().await;
+ }
++
++#[tokio::test]
++async fn a_throttled_head_spends_the_upload_budget_without_writing() {
++    let mut server = mockito::Server::new_async().await;
++    let digest = CacheDigest::blake3(b"throttled head");
++    let head = server
++        .mock("HEAD", blob_path(&digest).as_str())
++        .with_status(503)
++        .with_header("retry-after", "3600")
++        .expect(1)
++        .create_async()
++        .await;
++    let write = server
++        .mock("PUT", blob_path(&digest).as_str())
++        .expect(0)
++        .create_async()
++        .await;
++    let mut store = test_store_with(&server, Duration::from_secs(1), 3);
++    store.set_write_stall_budget(Duration::from_secs(30));
++
++    let error = tokio::time::timeout(
++        Duration::from_secs(10),
++        store.put_blob(&BlobUpload {
++            digest,
++            source: BlobSource::Bytes(b"throttled head".to_vec()),
++        }),
++    )
++    .await
++    .expect("HEAD abandons instead of sleeping out Retry-After")
++    .expect_err("the upload is abandoned");
++
++    assert!(
++        error.to_string().contains("uploads were abandoned"),
++        "{error}"
++    );
++    assert!(store.writes_abandoned());
++    head.assert_async().await;
++    write.assert_async().await;
++}
++
++#[tokio::test]
++async fn a_transient_head_failure_retries_then_skips_the_write() {
++    let mut server = mockito::Server::new_async().await;
++    let contents = b"already present after retry";
++    let digest = CacheDigest::blake3(contents);
++    let throttled = server
++        .mock("HEAD", blob_path(&digest).as_str())
++        .with_status(503)
++        .expect(1)
++        .create_async()
++        .await;
++    let present = server
++        .mock("HEAD", blob_path(&digest).as_str())
++        .with_status(200)
++        .expect(1)
++        .create_async()
++        .await;
++    let write = server
++        .mock("PUT", blob_path(&digest).as_str())
++        .expect(0)
++        .create_async()
++        .await;
++    let store = test_store_with(&server, Duration::from_secs(1), 1);
++
++    store
++        .put_blob(&BlobUpload {
++            digest,
++            source: BlobSource::Bytes(contents.to_vec()),
++        })
++        .await
++        .unwrap();
++
++    throttled.assert_async().await;
++    present.assert_async().await;
++    write.assert_async().await;
++}
++
++#[tokio::test]
++async fn a_blob_download_retries_after_a_mid_stream_disconnect() {
++    use std::io::{BufRead, Write};
++    use std::sync::atomic::{AtomicUsize, Ordering};
++
++    let contents = vec![b'a'; 64 * 1024];
++    let digest = CacheDigest::blake3(&contents);
++    let frame = zstd::bulk::compress(&contents, BLOB_ZSTD_LEVEL).unwrap();
++    let served = frame.clone();
++    let attempts = Arc::new(AtomicUsize::new(0));
++    let server_attempts = Arc::clone(&attempts);
++    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
++    let endpoint: Url = format!("http://{}", listener.local_addr().unwrap())
++        .parse()
++        .unwrap();
++    std::thread::spawn(move || {
++        for _ in 0..2 {
++            let (stream, _) = listener.accept().unwrap();
++            let mut reader = std::io::BufReader::new(stream);
++            let mut line = String::new();
++            loop {
++                line.clear();
++                if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
++                    break;
++                }
++            }
++            let attempt = server_attempts.fetch_add(1, Ordering::SeqCst);
++            let socket = reader.get_mut();
++            let _ = write!(
++                socket,
++                "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
++                served.len()
++            );
++            if attempt == 0 {
++                let half = (served.len() / 2).max(1);
++                let _ = socket.write_all(&served[..half]);
++            } else {
++                let _ = socket.write_all(&served);
++            }
++            let _ = socket.flush();
++        }
++    });
++
++    let mockito = mockito::Server::new_async().await;
++    let store = S3RemoteCache::new(S3RemoteCacheConfig {
++        endpoint: Some(endpoint),
++        retries: 1,
++        download_timeout: Duration::from_secs(5),
++        ..config(&mockito)
++    })
++    .unwrap();
++    let staging = tempfile::tempdir().unwrap();
++
++    let downloaded = store
++        .get_blob_file(&digest, staging.path())
++        .await
++        .expect("mid-stream disconnect is retried and succeeds on the second attempt");
++
++    assert_eq!(attempts.load(Ordering::SeqCst), 2);
++    assert_eq!(fs::read(downloaded.path()).unwrap(), contents);
++}
+diff --git a/crates/mbx-cache-core/src/upload_timer.rs b/crates/mbx-cache-core/src/upload_timer.rs
+index b8bcd62680c30ab564dc53cf99f31e69edc3231a..3a4f1d3c6de04c0d63dce7a893ac0164d22d381f 100644
+--- a/crates/mbx-cache-core/src/upload_timer.rs
++++ b/crates/mbx-cache-core/src/upload_timer.rs
+@@ -144,7 +144,9 @@ pub(crate) mod test_server {
+                 length = Some(value.trim().parse::<usize>().unwrap());
+             }
+         }
+-        let (status, body) = if request.starts_with("GET") {
++        let (status, body) = if request.starts_with("HEAD") {
++            ("404 Not Found", String::new())
++        } else if request.starts_with("GET") {
+             (
+                 "200 OK",
+                 serde_json::json!({
+diff --git a/crates/mbx/tests/doctor.rs b/crates/mbx/tests/doctor.rs
+index c63a5f6ce96df256a7d453075fccb0a36d25984f..dc8bc59580fb127ca212d3090728b4e008b7fe36 100644
+--- a/crates/mbx/tests/doctor.rs
++++ b/crates/mbx/tests/doctor.rs
+@@ -11,7 +11,7 @@ fn doctor_json_distinguishes_s3_throttling_from_other_failures() {
+         (403, "InvalidAccessKeyId", false),
+     ] {
+         let probe = server
+-            .mock("GET", "/cache-bucket/acme/v1/connectivity-probe")
++            .mock("GET", "/cache-bucket/acme/v2/connectivity-probe")
+             .with_status(status)
+             .with_body(format!("<Error><Code>{code}</Code></Error>"))
+             .expect(1)
 diff --git a/docs/remote-cache.md b/docs/remote-cache.md
-index d53e5628b3888fbff239abd1b13dbd73ba1ef3d2..7b6e63e2d171c41c967e92a423bede8e733a0485 100644
+index 5d5b3d8be5d2684669460d0002524a915dd5a580..a300e39f6f7bf35195d013032cf846894edefb85 100644
 --- a/docs/remote-cache.md
 +++ b/docs/remote-cache.md
 @@ -181,7 +181,16 @@ A bucket also does not coordinate in-flight compilations, answer batched

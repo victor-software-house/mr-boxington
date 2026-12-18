@@ -1,10 +1,12 @@
 name: Fork CI
 
 # The upstream workflows are disabled in this fork, which keeps its patches on
-# downstream. This checks the crate the source patches change; the release
-# run builds mbx itself for each tarball.
+# downstream. This checks the crates the source patches change on Linux and
+# Windows; the release run builds mbx itself for each archive.
 on:
   push:
+    branches: [downstream]
+  pull_request:
     branches: [downstream]
   workflow_dispatch:
 
@@ -17,8 +19,12 @@ concurrency:
 
 jobs:
   verify:
-    name: Verify
-    runs-on: ubuntu-26.04
+    name: Verify (${{ matrix.runner }})
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-26.04, windows-2025]
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     steps:
       - name: Check out repository
@@ -26,8 +32,13 @@ jobs:
         with:
           persist-credentials: false
       - name: Format
+        if: runner.os == 'Linux'
         run: cargo fmt --all --check
       - name: Lint
-        run: cargo clippy --locked -p mbx-cache-core --all-targets -- -D warnings
-      - name: Test
+        run: cargo clippy --locked -p mbx-cache-core -p mbx --bins --lib --tests -- -D warnings
+      - name: Test mbx-cache-core
         run: cargo test --locked -p mbx-cache-core --lib
+      - name: Test rustdoc unit tests
+        run: cargo test --locked -p mbx --lib rustdoc::tests
+      - name: Test doctor
+        run: cargo test --locked -p mbx --test doctor

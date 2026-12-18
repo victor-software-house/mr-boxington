@@ -33,7 +33,9 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    # A changed benchmark invalidates the reels. Give a cold runner time
+    # to fetch system packages, render both videos, and still build the site.
+    timeout-minutes: 35
     # Read-only: this job also runs pull request code. configure-pages only
     # reads the site's settings; publishing needs write access, which only the
     # deploy job below has, and it runs only on main.
@@ -50,7 +52,7 @@ jobs:
         with:
           workspaces: ". -> target/mbx-bootstrap-build"
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
+      - uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
         with:
           minimum_release_age: 0s
       - uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6
@@ -78,7 +80,7 @@ jobs:
         if: steps.showreel.outputs.cache-hit != 'true'
         run: |
           sudo apt-get update -q
-          sudo apt-get install -y -q ffmpeg
+          sudo apt-get install -y -q --no-install-recommends ffmpeg
           (cd docs && aube install && aube exec playwright-core install --with-deps chromium-headless-shell)
           echo "SHOWREEL_REQUIRE_CHROMIUM=1" >> "$GITHUB_ENV"
           mise run render:showreel

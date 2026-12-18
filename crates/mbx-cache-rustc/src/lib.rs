@@ -166,6 +166,29 @@ const SUPPORTED_CODEGEN_OPTIONS: &[&str] = &[
     "unsafe-allow-abi-mismatch",
 ];
 
+/// The LLVM passes a `-Cpasses` list may name and still be keyed as text:
+/// SanitizerCoverage, which cargo-fuzz adds to every compilation. It
+/// instruments the code in place, reading and writing nothing else.
+const KEYED_LLVM_PASSES: &[&str] = &["sancov-module"];
+
+/// The sanitizers `-Zsanitizer` accepts, as rustc lists them.
+const SANITIZERS: &[&str] = &[
+    "address",
+    "cfi",
+    "dataflow",
+    "hwaddress",
+    "kcfi",
+    "kernel-address",
+    "kernel-hwaddress",
+    "leak",
+    "memory",
+    "memtag",
+    "realtime",
+    "safestack",
+    "shadow-call-stack",
+    "thread",
+];
+
 const NATIVE_DIRECTORY_PREDICTION_PREFIX: &str = "@native-directory:";
 const MAX_PREDICTED_INPUTS: usize = 16 * 1024;
 // A compact payload is capped on the wire by the protocol. Bound its expanded
@@ -1880,6 +1903,34 @@ impl<'a> Parser<'a> {
                     Some(_) => Err(BypassReason::UnknownFlag(format!("-Z{option}"))),
                 };
             }
+            // Instruments the generated code. A native link also links the
+            // sanitizer's runtime, which `check_native_link_is_portable`
+            // refuses to cache. The ignorelist and ABI-list options name
+            // files and stay unmodeled.
+            if name == "sanitizer" {
+                return match value {
+                    Some(list)
+                        if !list.is_empty()
+                            && list.split(',').all(|entry| SANITIZERS.contains(&entry)) =>
+                    {
+                        self.parsed.push(Argument::Plain(format!("-Z{option}")));
+                        Ok(())
+                    }
+                    None | Some("") => Err(BypassReason::MissingValue(format!("-Z{name}"))),
+                    Some(_) => Err(BypassReason::UnknownFlag(format!("-Z{option}"))),
+                };
+            }
+            // cargo-fuzz adds this with `--sanitizer=memory`. Without a value
+            // rustc tracks origins at level 2.
+            if name == "sanitizer-memory-track-origins" {
+                return match value {
+                    None | Some("0" | "1" | "2") => {
+                        self.parsed.push(Argument::Plain(format!("-Z{option}")));
+                        Ok(())
+                    }
+                    Some(_) => Err(BypassReason::UnknownFlag(format!("-Z{option}"))),
+                };
+            }
             if option.starts_with("threads=") {
                 self.parsed.push(Argument::Plain(format!("-Z{option}")));
                 return Ok(());
@@ -1971,6 +2022,39 @@ impl<'a> Parser<'a> {
                 flag: "-Cprofile-use".into(),
                 path,
             });
+            return Ok(());
+        }
+        // Extra LLVM passes, run in order after rustc's own. A pass can read
+        // or write files of its own (`dot-cfg` writes a graph beside the
+        // output), so the list is keyed verbatim, in order, only when every
+        // entry is a pass known to change just the code generated.
+        if name == "passes" {
+            let list = value.split_once('=').map_or("", |(_, list)| list);
+            if let Some(pass) = list
+                .split_whitespace()
+                .find(|pass| !KEYED_LLVM_PASSES.contains(pass))
+            {
+                return Err(BypassReason::UnknownCodegenOption(format!("passes={pass}")));
+            }
+            self.parsed
+                .push(Argument::Plain(format!("--codegen={value}")));
+            return Ok(());
+        }
+        // LLVM's own options can name files to read or write, so an
+        // `llvm-args` list is keyed as text only when every option in it is
+        // one that just tunes the code LLVM generates.
+        if name == "llvm-args" {
+            let list = value.split_once('=').map_or("", |(_, list)| list);
+            if let Some(option) = list
+                .split_whitespace()
+                .find(|option| !keyed_llvm_option(option))
+            {
+                return Err(BypassReason::UnknownCodegenOption(format!(
+                    "llvm-args={option}"
+                )));
+            }
+            self.parsed
+                .push(Argument::Plain(format!("--codegen={value}")));
             return Ok(());
         }
         if SUPPORTED_CODEGEN_OPTIONS.binary_search(&name).is_err()
@@ -2417,7 +2501,9 @@ impl Parser<'_> {
             let option = value.strip_prefix("--codegen=")?;
             let (name, value) = option.split_once('=').unwrap_or((option, ""));
             (matches!(name, "link-arg" | "link-args")
-                && !(name == "link-arg" && elf_keyword_is_modeled(link_output, value))
+                && !(name == "link-arg"
+                    && (elf_keyword_is_modeled(link_output, value)
+                        || linker_thread_count_is_modeled(link_output, value)))
                 && !msvc_options_are_modeled(link_output, name, value))
             .then_some(option)
         })
@@ -2486,6 +2572,15 @@ impl Parser<'_> {
             let Argument::Plain(value) = argument else {
                 continue;
             };
+            // A sanitizer links its runtime from the sysroot, which is not in
+            // the key when `--sysroot` names one, and on macOS rustc also
+            // embeds that runtime's absolute directory as an rpath. Libraries
+            // carry no runtime, so only the link bypasses.
+            if let Some(sanitizer) = value.strip_prefix("-Zsanitizer=") {
+                return Err(BypassReason::UnportableNativeLink(format!(
+                    "sanitizer={sanitizer}"
+                )));
+            }
             // `-g` is rustc's shorthand for debug info, and arrives as itself
             // rather than as a codegen option.
             let (name, value) = if value == "-g" {
@@ -2581,6 +2676,36 @@ fn apple_deployment_target_variables(triple: &str) -> &'static [&'static str] {
     }
 }
 
+/// Whether one option in a `-Cllvm-args` list can be keyed as text: the
+/// SanitizerCoverage and branch-folding options cargo-fuzz passes, which only
+/// change the code LLVM generates. LLVM accepts one or two leading dashes.
+/// Other SanitizerCoverage options, such as the allowlist and ignorelist,
+/// name files the key would not describe.
+fn keyed_llvm_option(option: &str) -> bool {
+    let Some(option) = option
+        .strip_prefix("--")
+        .or_else(|| option.strip_prefix('-'))
+    else {
+        return false;
+    };
+    let (name, value) = option
+        .split_once('=')
+        .map_or((option, None), |(name, value)| (name, Some(value)));
+    match name {
+        "sanitizer-coverage-level" | "simplifycfg-branch-fold-threshold" => value
+            .is_some_and(|value| !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit())),
+        "sanitizer-coverage-inline-8bit-counters"
+        | "sanitizer-coverage-pc-table"
+        | "sanitizer-coverage-stack-depth"
+        | "sanitizer-coverage-trace-compares"
+        | "sanitizer-coverage-trace-divs"
+        | "sanitizer-coverage-trace-geps" => {
+            matches!(value, None | Some("true" | "false" | "1" | "0"))
+        }
+        _ => false,
+    }
+}
+
 fn safe_install_name(name: &str) -> bool {
     !name.is_empty()
         && name
@@ -2625,6 +2750,24 @@ fn elf_keyword_is_modeled(link_output: LinkOutput, value: &str) -> bool {
                     | "relro"
             )
         })
+}
+
+/// Whether this is `-Wl,--threads=N` on a native Linux link.
+///
+/// The option sets how many threads lld, mold, or wild may use. It names no
+/// file and does not change what they write. It stays in the key as text, so a
+/// link a linker would reject is never answered by one that omitted it.
+fn linker_thread_count_is_modeled(link_output: LinkOutput, value: &str) -> bool {
+    cfg!(target_os = "linux")
+        && matches!(
+            link_output,
+            LinkOutput::NativeExecutable
+                | LinkOutput::NativeProcMacro
+                | LinkOutput::NativeSharedLibrary
+        )
+        && value
+            .strip_prefix("-Wl,--threads=")
+            .is_some_and(|count| !count.is_empty() && count.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// `-C link-arg` / `-C link-args` values that `link.exe` and `lld-link` read

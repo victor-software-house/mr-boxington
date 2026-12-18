@@ -199,6 +199,55 @@ pub(crate) fn compile(
     arguments: &[OsString],
     wrapper_argument: Option<&OsStr>,
 ) -> Result<ExitCode> {
+    let exit = compile_cached(rustc, arguments, wrapper_argument)?;
+    // Whether the program was just linked or restored, its debug map names
+    // the objects relative to the profile directory; see `debug_map`.
+    if let Err(error) = locate_debug_objects(arguments) {
+        session::report_shim_warning(&format!(
+            "debug info may not resolve in backtraces: {error:#}"
+        ));
+    }
+    Ok(exit)
+}
+
+/// Point the debug map of a program linked under this shim's `-oso_prefix` at
+/// this checkout's objects. Build scripts and proc macros are left as linked:
+/// their bytes key other compilations, which checkouts share.
+fn locate_debug_objects(arguments: &[OsString]) -> Result<()> {
+    let Cow::Owned(extended) = with_oso_prefix(arguments, true) else {
+        return Ok(());
+    };
+    let Some(prefix) = extended
+        .last()
+        .and_then(|argument| argument.to_str())
+        .and_then(|argument| argument.strip_prefix("-Clink-arg=-Wl,-oso_prefix,"))
+    else {
+        return Ok(());
+    };
+    let invocation =
+        RustcInvocation::parse_with(&extended, ParseOptions::caching_native_links(true))?;
+    if !invocation.links_natively()
+        || matches!(
+            compiler_unit_kind(&extended, invocation.crate_name()).as_deref(),
+            Some("build-script" | "proc-macro")
+        )
+    {
+        return Ok(());
+    }
+    let outputs = invocation.outputs(&std::env::current_dir()?)?;
+    for path in &outputs.files {
+        if outputs.is_executable(path) && path.is_file() {
+            crate::debug_map::make_absolute(path, Path::new(prefix))?;
+        }
+    }
+    Ok(())
+}
+
+fn compile_cached(
+    rustc: &OsStr,
+    arguments: &[OsString],
+    wrapper_argument: Option<&OsStr>,
+) -> Result<ExitCode> {
     let cargo_arguments = arguments;
     let setup = crate::phase_timing::phase("key");
     let working_dir = std::env::current_dir()?;
@@ -322,6 +371,8 @@ pub(crate) fn compile(
         ));
     }
     let learned_enabled = learned_requested && !verify && incremental_safe;
+    let baseline_enabled =
+        learned_enabled && !eager_requested && session::baseline_incremental_requested();
     let mut verification = None;
     let mut action_lookup_attempted = false;
     let mut current_diagnostic = None;
@@ -359,6 +410,26 @@ pub(crate) fn compile(
             ChangedEnvironment::LookUp,
         )
     };
+    // A learned build keeps state for a workspace unit from the first time it
+    // compiles the unit, so the unit's first edit has state to start from
+    // instead of compiling from scratch to create it. Every lookup and stored
+    // result of such a unit is keyed as a result compiled with state is, so a
+    // plain key still only ever names one compiled without. The reverse does
+    // not hold and need not: a unit that ends up compiling without state, as
+    // when its state is past its budget, keeps that key, as a CI unit whose
+    // fetched state belongs to another checkout path does. A key of its own
+    // would stop it restoring what other checkouts stored, and them restoring
+    // what it stores.
+    let workspace_baseline =
+        baseline_enabled && !private_inputs && source_is_in_workspace(&compilation);
+    let mut baseline = false;
+    if workspace_baseline
+        && !learned.engaged()
+        && let Some(plan) = baseline_incremental_plan(&compilation, &outputs)
+    {
+        baseline = plan.engaged();
+        learned = plan;
+    }
     // A workspace crate whose sources changed again is planned for private
     // incremental state without a lookup. Returning to content the cache holds,
     // as after a branch switch or a revert, would then recompile the crate and
@@ -369,6 +440,7 @@ pub(crate) fn compile(
         private_inputs,
         eager_requested,
         session::shared_incremental_requested(),
+        baseline,
         learned.engaged(),
         learned.record.is_some(),
         outputs.dep_info.is_file(),
@@ -376,8 +448,10 @@ pub(crate) fn compile(
     // Shared incremental state: an eager unit compiled this way is stored like
     // any miss, under a key of its own and with its state attached, so its
     // outputs are not private and its dependents may hit too.
-    let publish_eager = lookup_first == LookupFirst::EagerPublish;
-    if publish_eager {
+    let carry_state = lookup_first == LookupFirst::EagerPublish;
+    // A baseline is stored the same way, without its state.
+    let publish_eager = carry_state || lookup_first == LookupFirst::Baseline;
+    if publish_eager || workspace_baseline {
         compilation.incremental_state = Some(incremental::STATE_GENERATION.into());
     }
     let hot_after_lookup = if lookup_first == LookupFirst::No {
@@ -441,7 +515,7 @@ pub(crate) fn compile(
                             ..Default::default()
                         }),
                     );
-                    install_build_script_shim(&invocation, &outputs, &action);
+                    mark_host_outputs(&invocation, &arguments, &outputs, &action);
                     let _ = replay_bytes(&cached.stdout, &cached.stderr);
                     return Ok(ExitCode::SUCCESS);
                 }
@@ -483,7 +557,7 @@ pub(crate) fn compile(
                 if verify {
                     verification = Some(cached);
                 } else {
-                    install_build_script_shim(&invocation, &outputs, &cached.action);
+                    mark_host_outputs(&invocation, &arguments, &outputs, &cached.action);
                     let _ = replay_bytes(&cached.stdout, &cached.stderr);
                     return Ok(ExitCode::SUCCESS);
                 }
@@ -539,7 +613,7 @@ pub(crate) fn compile(
         ) {
             Ok(Some(cached)) => {
                 flight.flight.finish_restore(true);
-                install_build_script_shim(&invocation, &outputs, &cached.action);
+                mark_host_outputs(&invocation, &arguments, &outputs, &cached.action);
                 let _ = replay_bytes(&cached.stdout, &cached.stderr);
                 return Ok(ExitCode::SUCCESS);
             }
@@ -622,6 +696,7 @@ pub(crate) fn compile(
                             // the remote promise is ephemeral, while this
                             // record survives for the next local flight.
                             flight.flight.leave(&prediction.payload);
+                            mark_host_outputs(&invocation, &arguments, &outputs, &cached.action);
                             let _ = replay_bytes(&cached.stdout, &cached.stderr);
                             return Ok(ExitCode::SUCCESS);
                         }
@@ -664,7 +739,7 @@ pub(crate) fn compile(
     // the state its previous result carried, when that fits this checkout.
     let mut fetched_state = None;
     let mut state_record_only = false;
-    if publish_eager
+    if carry_state
         && learned.engaged()
         && let Some(unit) = learned.directory.clone()
         && !incremental::holds_finished_session(&unit)
@@ -708,7 +783,35 @@ pub(crate) fn compile(
         learned.directory.as_deref(),
         wrapper_argument,
     );
-    let permit = crate::scheduler::pool().and_then(|pool| pool.admit(&demand));
+    // With build servers configured, a library compilation that would have to
+    // wait here is offered to them while it waits. Everything else, and
+    // everything on a machine with room, is admitted as it always was.
+    let candidate = (crate::build_server::configured()
+        && !verify
+        && !private_inputs
+        && !learned.engaged()
+        && incremental_flag.is_none()
+        && wrapper_argument.is_none()
+        && unit_kind.as_deref() == Some("lib"))
+    .then(|| build_server_candidate(rustc, &arguments, invocation.crate_name()))
+    .flatten();
+    let mut spilled = candidate
+        .as_ref()
+        .filter(|_| crate::build_server::offers_first())
+        .and_then(crate::build_server::client::Candidate::offer_first);
+    let mut permit = match (crate::scheduler::pool(), &candidate) {
+        (_, Some(_)) if spilled.is_some() => None,
+        (Some(pool), Some(candidate)) => {
+            match pool.admit_or_spill(&demand, &mut |waited| candidate.offer(waited)) {
+                crate::scheduler::Admission::Local(permit) => permit,
+                crate::scheduler::Admission::Spilled(accepted) => {
+                    spilled = Some(accepted);
+                    None
+                }
+            }
+        }
+        (pool, _) => pool.and_then(|pool| pool.admit(&demand)),
+    };
     // Capture these after admission: an edit while this compile waits for
     // capacity happened before rustc ran and belongs to the valid compilation
     // it is about to perform, not to the overlap this snapshot detects.
@@ -758,7 +861,7 @@ pub(crate) fn compile(
     // write fails, so a unit that may need a retry never announces metadata
     // it is about to replace.
     let forwarded = session::forward_compiler_notifications_requested();
-    let deferred = forwarded && retry_out_dir.is_some();
+    let mut deferred = forwarded && retry_out_dir.is_some();
     // An earlier hit may have linked these very paths to the store's objects,
     // which are read-only so that nothing rewrites them in place. rustc would
     // refuse them rather than overwrite them.
@@ -777,25 +880,84 @@ pub(crate) fn compile(
     );
     let eligible =
         wrapper_argument.is_none() && !invocation.crate_name().starts_with("build_script_");
+    // A build server that accepted this compilation runs it now. Whatever
+    // goes wrong there, the compilation runs here instead and the build never
+    // learns of it.
+    let mut remote = None;
+    let mut announced = false;
+    if let Some(accepted) = spilled.take() {
+        let request = crate::build_server::client::Request {
+            working_dir: &working_dir,
+            required_inputs: &required_inputs,
+            outputs: outputs
+                .files
+                .iter()
+                .chain(std::iter::once(&outputs.dep_info))
+                .map(|path| working_dir.join(path))
+                .collect(),
+            dep_info: &outputs.dep_info,
+            forward: forwarded,
+        };
+        match crate::phase_timing::measure("compiler", || {
+            run_compiler_remotely(accepted, &request, &portable.mappings)
+        }) {
+            Ok(ran) => {
+                // Its diagnostics were held back like a deferred local run's,
+                // and are released below in the same way.
+                deferred = forwarded;
+                remote = Some(ran);
+            }
+            Err(failure) => {
+                session::report_shim_debug(&format!(
+                    "{} is compiled here after a build server did not finish it: {:#}",
+                    invocation.crate_name(),
+                    failure.error
+                ));
+                announced = failure.announced;
+                // It takes its turn here, now that this is where it runs.
+                permit = crate::scheduler::pool().and_then(|pool| pool.admit(&demand));
+                if let Some(permit) = &permit {
+                    permit.mark_held(&mut command);
+                }
+            }
+        }
+    }
+    let ran_remotely = remote.is_some();
     let cpu_before = crate::scheduler::child_cpu_time();
-    let output = crate::phase_timing::measure("compiler", || {
-        run_compiler_with(
-            &mut command,
-            forwarded,
-            deferred,
-            eligible,
-            &portable.mappings,
-        )
-    })
-    .wrap_err("failed to execute rustc")?;
+    let (output, remote_cpu_ns) = match remote {
+        Some((output, cpu_ns)) => (output, Some(cpu_ns)),
+        None => {
+            // Cargo may already have heard of this unit's metadata from the
+            // server's attempt, and treats hearing it twice as an error. Then
+            // nothing is forwarded live, and everything but the announcements
+            // is released below like a deferred run's.
+            let live = forwarded && !announced;
+            if announced {
+                deferred = true;
+            }
+            let output = crate::phase_timing::measure("compiler", || {
+                run_compiler_with(
+                    &mut command,
+                    live,
+                    live && deferred,
+                    eligible,
+                    &portable.mappings,
+                )
+            })
+            .wrap_err("failed to execute rustc")?;
+            (output, None)
+        }
+    };
     // This process reaped rustc, and rustc reaped its linker, so the growth of
-    // the children's total is the compiler process tree's.
-    let compiler_cpu_ns =
+    // the children's total is the compiler process tree's. A build server
+    // reports the same for the compiler it ran.
+    let compiler_cpu_ns = remote_cpu_ns.unwrap_or_else(|| {
         cpu_before
             .zip(crate::scheduler::child_cpu_time())
             .map_or(0, |(before, after)| {
                 u64::try_from(after.saturating_sub(before).as_nanos()).unwrap_or(u64::MAX)
-            });
+            })
+    });
     let retry_out_dir = retry_out_dir.filter(|_| shared_out_dir_write_failed(&output));
     if deferred && retry_out_dir.is_none() {
         // No retry: release the diagnostics held back, so that from here on
@@ -875,13 +1037,17 @@ pub(crate) fn compile(
         if learned_enabled && final_output.status.success() {
             save_dep_info(&compilation, &outputs);
         }
-        session::check_low_disk_after_compile();
+        session::check_disk_after_compile();
         return Ok(exit_code(final_output.status));
     }
     // Released before the outputs are read back and published: hashing and
     // storing cost I/O, not the CPU and memory the permit stands for.
     drop(permit);
-    crate::scheduler::record_compiler_memory(&demand, &output.status);
+    // What ran elsewhere used no memory here, and the server keeps its own
+    // record; this process's children were only the connection.
+    if !ran_remotely {
+        crate::scheduler::record_compiler_memory(&demand, &output.status);
+    }
     let timing = CompileTiming {
         cpu_ns: compiler_cpu_ns,
         crate_name: invocation.crate_name().to_string(),
@@ -1027,6 +1193,24 @@ pub(crate) fn compile(
                 &divergence,
             ));
         }
+        // A verified macro's dependents have to be keyed as a restored one's
+        // are, or they are never looked up, let alone verified.
+        // Named from what was just compiled, not from the lookup: a source
+        // edited between the two would leave the new library under the old
+        // action.
+        if output.status.success() && compiles_a_proc_macro(&arguments, invocation.crate_name()) {
+            match compiled_action(
+                &compilation,
+                &outputs.dep_info,
+                compilation_started,
+                &input_snapshots,
+            ) {
+                Ok(action) => record_proc_macro(&invocation, &arguments, &outputs, &action),
+                Err(error) => {
+                    session::report_shim_warning(&format!("proc macro was not recorded: {error:#}"))
+                }
+            }
+        }
         if let Some(objects) = objects.take() {
             objects.remove_superseded(&output.status);
         }
@@ -1120,7 +1304,7 @@ pub(crate) fn compile(
                                 .directory
                                 .as_deref()
                                 .filter(|_| {
-                                    publish_eager && session::incremental_state_packing_requested()
+                                    carry_state && session::incremental_state_packing_requested()
                                 })
                                 .map(StateToAttach::Unit)
                         };
@@ -1130,7 +1314,11 @@ pub(crate) fn compile(
                         packed_state = packed;
                         action
                     };
-                    install_build_script_shim(&invocation, &outputs, &action.digest);
+                    if private_outputs {
+                        install_build_script_shim(&invocation, &outputs, &action.digest);
+                    } else {
+                        mark_host_outputs(&invocation, &arguments, &outputs, &action.digest);
+                    }
                     // The flight prediction is only left behind a *published* result:
                     // an incremental artifact was withheld from the store, so a
                     // waiter restoring through its key could only miss.
@@ -1166,7 +1354,7 @@ pub(crate) fn compile(
     if !compiler_input_invalid && let Some(objects) = objects.take() {
         objects.remove_superseded(&output.status);
     }
-    session::check_low_disk_after_compile();
+    session::check_disk_after_compile();
     session::record_compiler_invocation_with_metadata(
         recorded_outcome,
         Some(&timing.crate_name),
@@ -1323,6 +1511,66 @@ fn run_compiler(
 /// [`run_compiler`] that, when `defer` is set, forwards only artifact
 /// notifications live and holds every other line for the caller to replay with
 /// [`replay_unforwarded`] once it knows no retry follows.
+/// A compilation that may be offered to a build server, when this process
+/// can describe its compiler to one.
+fn build_server_candidate(
+    rustc: &OsStr,
+    arguments: &[OsString],
+    crate_name: &str,
+) -> Option<crate::build_server::client::Candidate> {
+    let cache_dir = crate::scheduler::pool()?.dir.parent()?;
+    crate::build_server::client::Candidate::new(
+        rustc,
+        || {
+            let identity = compiler_identity(rustc).ok()?;
+            // A codegen backend or driver of this machine's own is not
+            // something a server's toolchain can be checked for.
+            if identity.driver.is_some() || identity.rustc_version.contains("mbx-codegen-backend:")
+            {
+                return None;
+            }
+            Some((identity.rustc_version.clone(), identity.host.clone()))
+        },
+        crate_name,
+        arguments,
+        cache_dir,
+    )
+}
+
+/// Run a compilation on the build server that accepted it.
+///
+/// Its output is treated like a local compiler's whose diagnostics are held
+/// back: artifact notifications reach Cargo as they arrive, when notifications
+/// are forwarded at all, and the rest is returned for the caller to release.
+fn run_compiler_remotely(
+    accepted: crate::build_server::client::Accepted,
+    request: &crate::build_server::client::Request<'_>,
+    mappings: &[PathMapping],
+) -> std::result::Result<(Output, u64), crate::build_server::client::Failure> {
+    let forward = request.forward;
+    let completed = accepted.run(request, &mut |source| {
+        if forward {
+            forward_stream_deferring(source, std::io::stderr(), mappings, true)
+        } else {
+            let mut raw = Vec::new();
+            source.read_to_end(&mut raw)?;
+            Ok(OutputPaths::new(mappings).denormalize(&raw))
+        }
+    })?;
+    #[cfg(unix)]
+    let status = std::os::unix::process::ExitStatusExt::from_raw(0);
+    #[cfg(windows)]
+    let status = std::os::windows::process::ExitStatusExt::from_raw(0);
+    Ok((
+        Output {
+            status,
+            stdout: OutputPaths::new(mappings).denormalize(&completed.stdout),
+            stderr: completed.stderr,
+        },
+        completed.cpu_ns,
+    ))
+}
+
 fn run_compiler_with(
     command: &mut Command,
     forward: bool,
@@ -1706,7 +1954,7 @@ fn compile_execution_only_build_script(
             if !forwarded {
                 let _ = replay_bytes(&[], &output.stderr);
             }
-            session::check_low_disk_after_compile();
+            session::check_disk_after_compile();
             return Ok(ExitCode::FAILURE);
         }
         session::report_shim_warning(&format!(
@@ -1774,7 +2022,7 @@ fn compile_execution_only_build_script(
             ));
         }
     }
-    session::check_low_disk_after_compile();
+    session::check_disk_after_compile();
     if !forwarded {
         let _ = replay_output(&output);
     }
@@ -1888,6 +2136,38 @@ fn cargo_build_script_executable<'a>(
         .filter(|_| session::is_cargo_build_script(invocation.crate_name()))
 }
 
+/// Cargo moves a long command line into a response file, the crate type with it.
+fn compiles_a_proc_macro(arguments: &[OsString], crate_name: &str) -> bool {
+    compiler_unit_kind(&profile_arguments(arguments), crate_name).as_deref() == Some("proc-macro")
+}
+
+/// Leave what later keys need beside a host unit's outputs, once they are in
+/// place: a build script gets its execution shim, and a proc macro the record
+/// its dependents are keyed by.
+fn mark_host_outputs(
+    invocation: &RustcInvocation,
+    arguments: &[OsString],
+    outputs: &RustcOutputs,
+    action: &CacheDigest,
+) {
+    install_build_script_shim(invocation, outputs, action);
+    record_proc_macro(invocation, arguments, outputs, action);
+}
+
+/// Leave a proc macro the record its dependents are keyed by.
+fn record_proc_macro(
+    invocation: &RustcInvocation,
+    arguments: &[OsString],
+    outputs: &RustcOutputs,
+    action: &CacheDigest,
+) {
+    if compiles_a_proc_macro(arguments, invocation.crate_name())
+        && let Err(error) = crate::proc_macro_identity::record(outputs, action)
+    {
+        session::report_shim_warning(&format!("proc macro was not recorded: {error:#}"));
+    }
+}
+
 fn install_build_script_shim(
     invocation: &RustcInvocation,
     outputs: &RustcOutputs,
@@ -1985,6 +2265,10 @@ enum LookupFirst {
     /// carried if the unit has none, and is then stored under that key with
     /// its state attached.
     EagerPublish,
+    /// A workspace unit's baseline in a learned build: looked up under the
+    /// same key, compiled with private state on a miss and stored under that
+    /// key. Its state stays in this checkout; none is fetched or attached.
+    Baseline,
 }
 
 /// Decide [`LookupFirst`] for a unit whose plan is already made.
@@ -1992,11 +2276,13 @@ enum LookupFirst {
 /// A unit consuming a private artifact can never be described by a shared
 /// key, and verification never carries incremental state, so neither looks up
 /// here. Eager mode skips the lookup unless it shares its state.
+#[allow(clippy::too_many_arguments)]
 fn lookup_before_private_state(
     verify: bool,
     private_inputs: bool,
     eager_requested: bool,
     shared_incremental: bool,
+    baseline: bool,
     engaged: bool,
     learned_record: bool,
     dep_info_exists: bool,
@@ -2009,6 +2295,8 @@ fn lookup_before_private_state(
         } else {
             LookupFirst::No
         }
+    } else if baseline {
+        LookupFirst::Baseline
     } else if learned_record && dep_info_exists {
         LookupFirst::Learned
     } else {
@@ -2602,6 +2890,55 @@ fn eager_incremental_plan(compilation: &Compilation<'_>) -> LearnedPlan {
     })
 }
 
+/// The plan for a workspace unit this checkout is not editing: private state
+/// from this compilation on, and a result that is stored all the same.
+///
+/// A unit this checkout has no record of has never compiled here, and one
+/// whose sources match its record lost its result some other way, such as a
+/// changed dependency or a collected store. Either result describes the
+/// sources and nothing else, so it is worth storing, and compiling it with
+/// state is what lets the first edit reuse it. A unit whose sources moved
+/// from its record is being edited: `None` leaves it to learned reuse, which
+/// keeps it private. So does a record with no dep-info left to compare with.
+fn baseline_incremental_plan(
+    compilation: &Compilation<'_>,
+    outputs: &RustcOutputs,
+) -> Option<LearnedPlan> {
+    let planned = (|| {
+        let unit = incremental_unit_identity(compilation)?;
+        let Some(state_path) = churn_state_path(&unit) else {
+            return Result::<Option<LearnedPlan>>::Ok(None);
+        };
+        let record = match read_churn_state(&state_path) {
+            None => None,
+            Some(recorded) => {
+                if !outputs.dep_info.is_file() {
+                    return Ok(None);
+                }
+                let dep_info = RustcDepInfo::read(&outputs.dep_info)?;
+                let (discovered, absent) = discover_for_churn(compilation, &dep_info)?;
+                let sources = churn_fingerprint(compilation, &discovered, &absent);
+                if recorded.sources != sources.key() {
+                    return Ok(None);
+                }
+                Some((state_path, sources))
+            }
+        };
+        let plan = LearnedPlan {
+            hot: true,
+            record,
+            ..LearnedPlan::default()
+        }
+        .resolved(compilation, &unit);
+        // State past its budget compiles without any, as a hot unit's does.
+        Ok((plan.engaged() || plan.backstop_rejected).then_some(plan))
+    })();
+    planned.unwrap_or_else(|error| {
+        session::report_shim_debug(&format!("baseline state was not prepared: {error:#}"));
+        None
+    })
+}
+
 /// What [`reuse_hot_workspace_plan`] does with a unit whose environment
 /// changed.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -3135,6 +3472,7 @@ fn restore_prediction_payload(
         session::file_digest_cache(),
     )?;
     discovered.clone().apply_to(&mut context)?;
+    crate::proc_macro_identity::apply(&mut context.inputs);
     let candidates = ActionCandidates::build(compilation, context)?;
     if let Some(diagnostic) = diagnostic {
         *diagnostic = candidates
@@ -3437,8 +3775,26 @@ fn action_from_parsed_dep_info(
     )?;
     let mut context = base_action_context(compilation.rustc, working_dir, portable, invocation)?;
     discovered.clone().apply_to(&mut context)?;
+    crate::proc_macro_identity::apply(&mut context.inputs);
     let candidates = ActionCandidates::build(compilation, context)?;
     Ok((candidates, discovered))
+}
+
+/// The key of the compilation that just ran, refusing one whose inputs no
+/// longer match what the compiler read.
+fn compiled_action(
+    compilation: &Compilation<'_>,
+    dep_info: &Path,
+    started: SystemTime,
+    snapshots: &std::io::Result<BTreeMap<PathBuf, FileSnapshot>>,
+) -> Result<CacheDigest> {
+    let snapshots = snapshots
+        .as_ref()
+        .map_err(|error| eyre::eyre!(error.to_string()))?;
+    let (candidates, discovered) = action_from_dep_info(compilation, dep_info)?;
+    discovered.verify_not_modified_since_with_snapshots(started, snapshots)?;
+    discovered.verify()?;
+    Ok(candidates.literal.digest)
 }
 
 /// Build the shared key context for dep-info and prediction lookups, including
@@ -3451,10 +3807,16 @@ fn base_action_context(
 ) -> Result<ActionContext> {
     let _phase = crate::phase_timing::phase("key");
     let compiler = compiler_identity(rustc)?;
-    let environment = compiler_environment(
+    let mut environment = compiler_environment(
         invocation.deployment_target_variables(&compiler.host),
         |name| std::env::var(name).ok(),
     );
+    // A macOS link stores the objects its debug map names beside the program.
+    // A result stored without them must not answer for one stored with them.
+    // No variable a crate reads has `=` in its name, so this cannot collide.
+    if cfg!(target_os = "macos") && invocation.links_natively() {
+        environment.insert("mbx=debug-map-objects".into(), Some("1".into()));
+    }
     let mut context = ActionContext {
         compiler,
         working_dir: working_dir.to_path_buf(),
@@ -4006,6 +4368,19 @@ fn restore_result(
 
     let materialization_started = Instant::now();
     std::fs::create_dir_all(&outputs.directory)?;
+    // Objects an earlier build of this program left behind go once the
+    // restored ones are in place, as they do after a compilation. Only a
+    // result holding objects brings new ones: a build script's stay as linked.
+    let superseded =
+        if restore_outputs && files.iter().any(|(node, _)| node.name.ends_with(".rcgu.o")) {
+            let arguments = std::env::args_os().collect::<Vec<_>>();
+            crate::object_cleanup::ObjectSnapshot::before_compiling(
+                &profile_arguments(&arguments),
+                &std::env::current_dir()?,
+            )
+        } else {
+            None
+        };
     let staging = tempfile::tempdir_in(&outputs.directory)?;
     let mut staged = Vec::with_capacity(files.len());
     let mut restore = RestoreStats {
@@ -4120,6 +4495,9 @@ fn restore_result(
     finalize_restored_outputs(staged, restore_outputs)?;
     if restore_outputs {
         record_output_digests(&cached_outputs);
+    }
+    if let Some(snapshot) = superseded {
+        snapshot.remove_superseded(&std::process::ExitStatus::default());
     }
     restore.duration_ns = materialization_started
         .elapsed()
@@ -4284,6 +4662,10 @@ fn verification_divergence(cached: &CachedCompilation, output: &Output) -> Optio
         return Some(difference);
     }
     for expected in &cached.outputs {
+        // rustc names objects differently on every compilation.
+        if expected.path.to_string_lossy().ends_with(".rcgu.o") {
+            continue;
+        }
         let name = expected.path.display();
         let Ok(metadata) = std::fs::metadata(&expected.path) else {
             return Some(format!("{name} is missing"));
@@ -4374,13 +4756,11 @@ fn validated_outputs(
             ))
         })
         .collect::<Result<BTreeMap<_, _>>>()?;
-    if directory.files.len() != expected.len() {
-        bail!("cached rustc output set does not match the invocation");
-    }
     let mut files = Vec::with_capacity(directory.files.len());
     for node in directory.files {
         let (destination, executable) = expected
             .remove(&node.name)
+            .or_else(|| debug_object(outputs, &node.name).map(|path| (path, false)))
             .ok_or_else(|| eyre::eyre!("cached rustc output is unexpected: {}", node.name))?;
         validate_file_mode(&node, executable)?;
         files.push((node, destination));
@@ -4389,6 +4769,19 @@ fn validated_outputs(
         bail!("cached rustc output set is incomplete");
     }
     Ok(files)
+}
+
+/// Where the object named `name` goes, if it belongs to a program these
+/// outputs link. Which objects a link leaves behind is only known once it has
+/// run, so they are the one kind of output a result may hold unannounced.
+fn debug_object(outputs: &RustcOutputs, name: &str) -> Option<PathBuf> {
+    outputs
+        .files
+        .iter()
+        .filter(|path| outputs.is_executable(path))
+        .filter_map(|path| path.file_name()?.to_str())
+        .any(|program| crate::debug_map::is_unit_object(program, name))
+        .then(|| outputs.directory.join(name))
 }
 
 fn compiler_identity(rustc: &OsStr) -> Result<CompilerIdentity> {
@@ -5018,8 +5411,10 @@ fn replay_unforwarded(output: &Output) -> Result<()> {
 /// compiler left it. `unit_kind` is [`compiler_unit_kind`]: anything it does
 /// not recognise, a response file for instance, is copied.
 fn output_may_be_linked(unit_kind: Option<&str>, outputs: &RustcOutputs, path: &Path) -> bool {
-    !outputs.is_executable(path)
-        || matches!(unit_kind, Some("build-script" | "test" | "proc-macro"))
+    // Objects are read by path, and rustc may write one of the same name again.
+    path.extension() != Some(OsStr::new("o"))
+        && (!outputs.is_executable(path)
+            || matches!(unit_kind, Some("build-script" | "test" | "proc-macro")))
 }
 
 /// Store a compilation's result, with the incremental state of the unit at
@@ -5050,10 +5445,23 @@ fn publish_result<'a>(
     )?;
     blobs.extend([stdout.clone(), stderr.clone()]);
 
+    // The objects a program's debug map names, so that a restore can put them
+    // back where a backtrace looks for them.
+    let mut objects = Vec::new();
+    if !matches!(unit_kind, Some("build-script" | "proc-macro")) {
+        for path in outputs
+            .files
+            .iter()
+            .filter(|path| outputs.is_executable(path))
+        {
+            objects.extend(crate::debug_map::unit_objects(path)?);
+        }
+    }
     let output_paths = outputs
         .files
         .iter()
-        .chain(std::iter::once(&outputs.dep_info));
+        .chain(std::iter::once(&outputs.dep_info))
+        .chain(&objects);
     let mut files = Vec::with_capacity(outputs.files.len() + 1);
     let mut hashed_outputs = Vec::with_capacity(outputs.files.len());
     // rustc's own outputs that nothing writes again in place: mbx unlinks a

@@ -71,6 +71,7 @@ const MAX_DIAGNOSTIC_BYTES: usize = 4 * 1024;
 /// message, which deduplication already collapses; the cap only guards
 /// against a message that embeds something unique per compilation.
 const MAX_DIAGNOSTICS: usize = 128;
+type ProgressReporter = dyn Fn(&str) + Send + Sync;
 const ACTION_DIAGNOSTIC_PREFIX: &str = "@mbx-action-diagnostic\t";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -178,6 +179,8 @@ struct AtomicAgentStats {
     unconsulted: AtomicU64,
     incremental_compilations: AtomicU64,
     shared_state_restored_compilations: AtomicU64,
+    private_state_existing_compilations: AtomicU64,
+    private_state_cold_compilations: AtomicU64,
     shared_state_fetched_bytes: AtomicU64,
     shared_state_fetch_duration_ns: AtomicU64,
     shared_state_unpacked_bytes: AtomicU64,
@@ -459,6 +462,10 @@ pub struct CacheAgent {
     /// of each key: a fatal reason must still be surfaced after the same text
     /// appeared as a warning.
     diagnostics: Arc<Mutex<BTreeSet<(DiagnosticLevel, String)>>>,
+    /// Transient progress can share a UI's stderr capture without entering its
+    /// persistent diagnostic history. Independent of optional event recording.
+    progress_reporter: Option<Arc<ProgressReporter>>,
+    progress_busy: Arc<AtomicBool>,
     /// Whether this session has said the store skipped a result for want of
     /// space; it is said once however many results that skips.
     space_refusal_reported: Arc<AtomicBool>,
@@ -876,6 +883,22 @@ fn unproven_task_predictions<'a>(
         .collect()
 }
 
+/// How many withheld predictions are news: ones this run changed, or whose
+/// upload failed.
+///
+/// The rest are local history the remote manifest no longer lists, as when a
+/// cache server has evicted their results, which leaves nothing to warn about.
+fn newly_withheld<V>(
+    withheld: &BTreeSet<CacheDigest>,
+    changed: &BTreeMap<CacheDigest, V>,
+    failed: &BTreeSet<CacheDigest>,
+) -> usize {
+    withheld
+        .iter()
+        .filter(|invocation| changed.contains_key(invocation) || failed.contains(invocation))
+        .count()
+}
+
 /// Remove new or replacement predictions whose actions did not publish,
 /// restoring only the last value observed in the remote manifest.
 fn withhold_unpublished_updates(
@@ -1092,6 +1115,8 @@ impl CacheAgent {
             prefetch_transfers: Arc::new(tokio::sync::Semaphore::new(MAX_PREFETCH_TRANSFERS)),
             prefetch_tasks: Arc::new(Mutex::new(Vec::new())),
             diagnostics: Arc::new(Mutex::new(BTreeSet::new())),
+            progress_reporter: None,
+            progress_busy: Arc::default(),
             space_refusal_reported: Arc::default(),
             file_digests: Arc::new(Mutex::new(BTreeMap::new())),
             file_digest_locks: Arc::new(Mutex::new(BTreeMap::new())),
@@ -1120,6 +1145,17 @@ impl CacheAgent {
     #[must_use]
     pub fn with_observer(mut self, observer: Arc<dyn AgentEventObserver>) -> Self {
         self.observer = Some(observer);
+        self
+    }
+
+    /// Route transient scheduler feedback through the owning UI. The callback
+    /// receives the single-line message without a severity prefix.
+    #[must_use]
+    pub fn with_progress_reporter(
+        mut self,
+        reporter: impl Fn(&str) + Send + Sync + 'static,
+    ) -> Self {
+        self.progress_reporter = Some(Arc::new(reporter));
         self
     }
 
@@ -1849,7 +1885,7 @@ impl CacheAgent {
                     let replaced = replaced_task_predictions(remote_predictions, &candidates);
                     // A successful upload by this queue proves an otherwise
                     // local-only value is now safe to advertise.
-                    let unpublished = unpublished_task_actions(unproven, &held, failed);
+                    let unpublished = unpublished_task_actions(unproven, &held, failed.clone());
                     (candidates, replaced, unpublished)
                 } else {
                     // Unknown provenance must not turn an inherited baseline
@@ -1873,10 +1909,16 @@ impl CacheAgent {
                         .filter(|prediction| candidates.contains(&prediction.invocation))
                         .map(|prediction| prediction.action.clone())
                         .collect();
-                    let unpublished = unpublished_task_actions(unproven, &held, failed);
+                    let unpublished = unpublished_task_actions(unproven, &held, failed.clone());
                     (candidates, Vec::new(), unpublished)
                 };
             let prediction_count = manifest.predictions.len();
+            let failed_invocations = manifest
+                .predictions
+                .iter()
+                .filter(|prediction| failed.contains(&prediction.action))
+                .map(|prediction| prediction.invocation.clone())
+                .collect();
             let withheld = withhold_unpublished_updates(
                 &mut manifest,
                 &withhold_candidates,
@@ -1889,13 +1931,13 @@ impl CacheAgent {
                 .remote
                 .as_ref()
                 .is_some_and(|remote| remote.is_unreachable());
-            if !withheld.is_empty() && !unreachable {
+            let omitted =
+                newly_withheld(&withheld, &state.changed_predictions, &failed_invocations);
+            if omitted != 0 && !unreachable {
                 // The local manifest keeps them: this checkout can still use
                 // what it built, and a later session can publish it.
                 warn!(
-                    "{} of {} predicted actions were not published, so the remote task action manifest omits them",
-                    withheld.len(),
-                    prediction_count
+                    "{omitted} of {prediction_count} predicted actions were not published, so the remote task action manifest omits them"
                 );
             }
             let published: BTreeMap<_, _> = manifest
@@ -2258,6 +2300,14 @@ impl CacheAgent {
                 .stats
                 .shared_state_restored_compilations
                 .load(Ordering::Relaxed),
+            private_state_existing_compilations: self
+                .stats
+                .private_state_existing_compilations
+                .load(Ordering::Relaxed),
+            private_state_cold_compilations: self
+                .stats
+                .private_state_cold_compilations
+                .load(Ordering::Relaxed),
             shared_state_fetched_bytes: self
                 .stats
                 .shared_state_fetched_bytes
@@ -2530,6 +2580,37 @@ impl CacheAgent {
                         .entry(unit)
                         .or_default()
                         .insert(outcome.to_string());
+                } else if target == "mbx::scheduler-progress" {
+                    // Transient warning-level feedback: do not spend the
+                    // diagnostic budget or accumulate warning-browser entries
+                    // for a new elapsed time or queue position every minute.
+                    if !self.progress_busy.swap(true, Ordering::AcqRel) {
+                        let busy = Arc::clone(&self.progress_busy);
+                        let reporter = self.progress_reporter.clone();
+                        // A full stderr pipe must not occupy cache request
+                        // workers. At most one detached print is outstanding;
+                        // further notices are best-effort and can be dropped.
+                        if std::thread::Builder::new()
+                            .name("mbx-progress-output".into())
+                            .spawn(move || {
+                                struct Reset(Arc<AtomicBool>);
+                                impl Drop for Reset {
+                                    fn drop(&mut self) {
+                                        self.0.store(false, Ordering::Release);
+                                    }
+                                }
+                                let _reset = Reset(busy);
+                                if let Some(reporter) = reporter {
+                                    reporter(&message);
+                                } else {
+                                    eprintln!("mbx[warning]: {message}");
+                                }
+                            })
+                            .is_err()
+                        {
+                            self.progress_busy.store(false, Ordering::Release);
+                        }
+                    }
                 } else {
                     debug!(target: &target, "{message}");
                 }
@@ -3207,6 +3288,20 @@ impl CacheAgent {
             .and_then(|metadata| metadata.shared_state.as_ref())
         {
             self.record_shared_state(shared);
+        }
+        // Fetched state is counted above; this is the rest of where a
+        // compilation's state came from.
+        let source = metadata
+            .as_ref()
+            .and_then(|metadata| metadata.incremental_state.as_ref())
+            .map(|state| state.source.as_str());
+        let counter = match source {
+            Some("existing") => Some(&self.stats.private_state_existing_compilations),
+            Some("cold") => Some(&self.stats.private_state_cold_compilations),
+            _ => None,
+        };
+        if let Some(counter) = counter {
+            counter.fetch_add(1, Ordering::Relaxed);
         }
         let mut compiler = self.stats.compiler.lock().unwrap();
         let stats = compiler.entry(outcome.to_string()).or_default();

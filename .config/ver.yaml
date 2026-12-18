@@ -58,6 +58,13 @@ assets:
     info_plist: .config/macos/Info.plist
     build: [cargo, rustc, --release, --locked, --package, mbx, --bin, mbx, --target, "{triple}", --, -C, "link-arg=-Wl,-sectcreate,__TEXT,__info_plist,{info_plist}"]
     sign: [codesign, --force, --options, runtime, --timestamp, --entitlements, .github/macos/entitlements.plist, --sign, "Developer ID Application", "{binary}"]
+  # Native Windows MSVC build with the embedded build-script launcher required
+  # (matching upstream release.yml) and upstream's zip asset filename so
+  # mr-boxington-action downloads it directly.
+  windows-x64:
+    name: mbx-x86_64-pc-windows-msvc.zip
+    env:
+      MBX_REQUIRE_BUILD_SCRIPT_LAUNCHER: "1"
 
 changelog:
   internal_authors:

@@ -60,6 +60,7 @@ pub mod util;
 mod analyze;
 mod ar;
 mod build_script;
+mod build_server;
 // A program of its own, which the build script compiles for Windows. This
 // crate shares the format of what it appends to each installed launcher, and
 // runs its tests.
@@ -71,6 +72,7 @@ mod cargo_layout;
 mod cc;
 mod compiler_warm;
 mod compilers;
+mod debug_map;
 mod digest_ledger;
 mod disk_usage;
 mod elastic;
@@ -83,6 +85,7 @@ mod materialize;
 mod object_cleanup;
 mod out_dir;
 mod pressure;
+mod proc_macro_identity;
 mod remove_by;
 mod retired;
 mod rustc;

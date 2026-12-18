@@ -46,6 +46,20 @@ Cache executions of build scripts using Cargo's freshness inputs.
 
 This may also be set in workspace `.mbx.toml`; the environment variable wins.
 
+### `build_servers`
+
+- **Type:** `option<list<string>>`
+- **Optional:** true
+- **Set with:** `MBX_BUILD_SERVERS`
+
+Machines that compile for this one when all of its own slots are taken.
+
+Each entry is an SSH destination, as in `["buildbox", "me@10.0.0.2"]`. None by default. A compilation that would have to wait for a scheduler slot here is offered to each server in order, and runs on the first with a slot free there; otherwise it waits here as before. A build on a machine with free slots never uses a server.
+
+mbx runs `ssh <server> mbx build-server` and sends the files the compilation reads, each of them once. The server must accept this machine's SSH key without a prompt, have `mbx` on the `PATH` of an SSH command, have `bwrap` (bubblewrap) installed, run Linux on the same CPU architecture, and have the same Rust toolchain installed with rustup. This machine must run Linux too. A server that is unreachable, busy, or lacks the toolchain is skipped and the compilation runs here, so a server can never fail a build.
+
+Only library crates that Cargo downloaded, from a registry or a git repository, are sent: a project's dependencies, in any profile. The workspace's own crates, binaries, tests, proc macros, build scripts, and Clippy runs compile here. The scheduler must be enabled (`scheduler.enabled`).
+
 ### `bypass_log`
 
 - **Type:** `option<path>`
@@ -93,9 +107,9 @@ With this off, `mbx exec` runs its command uncached. This may also be set in wor
 - **Default:** `true`
 - **Set with:** `MBX_CC_STORE_PATH_SPECIFIC`
 
-Store C objects that embed absolute paths under checkout-specific keys.
+Store C objects that embed a path of the checkout under checkout-specific keys.
 
-Disable for disposable worktrees to avoid storing objects that cannot be reused at another path. Existing entries may still be restored.
+Disable for disposable worktrees to avoid storing objects that cannot be reused at another path. Existing entries may still be restored. Objects that embed only paths outside the checkout, such as a registry source, are stored either way: other checkouts reuse them.
 
 ### `compiler_warm`
 
@@ -215,9 +229,22 @@ Over budget, mbx collects inactive incremental units least recently used first, 
 - **Default:** `1h`
 - **Set with:** `MBX_GC_INTERVAL`
 
-Minimum interval between automatic sweeps while the disks have room.
+Minimum interval between automatic sweeps while the disks have room and the cache has not grown past `gc.max_growth_size`.
 
-While a disk is short of `gc.min_free_size`, the interval is capped at five minutes, so sweeps can run that often even when this is longer.
+While a disk is short of `gc.min_free_size`, or has lost more than `gc.max_growth_size` of free space since the last collection, the interval is capped at five minutes, so sweeps can run that often even when this is longer.
+
+### `gc.max_growth_size`
+
+- **Type:** `option<string>`
+- **Optional:** true
+- **Default:** 10% of `gc.max_size`, at least 5 GiB
+- **Set with:** `MBX_GC_MAX_GROWTH_SIZE`
+
+Free space the disks that hold the cache directory and managed targets may lose after a collection before the next automatic sweep is brought forward, or `"none"`.
+
+Several builds at once can grow the cache far past its budgets inside one `gc.interval`. Each automatic sweep and each `mbx gc` records how much space those disks have free when it finishes. Once they have this much less, the wait for the next automatic sweep is capped at five minutes, the same as below `gc.min_free_size`, and a compilation that misses the cache can start it before its build ends. That sweep collects to the usual budgets and no further.
+
+The measure is free space, not the cache's own size: it counts managed targets, incremental state, and the action store alike, but also anything else written to those disks, and it misses growth that only refills space freed since the last collection. Outputs that share their bytes with the store by hard link or clone take no space and are not counted. `"none"` leaves sweeps to `gc.interval` and `gc.min_free_size`.
 
 ### `gc.max_size`
 
@@ -244,7 +271,7 @@ A size such as `50GiB` counts logical bytes across the action store, managed tar
 
 - **Type:** `option<string>`
 - **Optional:** true
-- **Default:** 10% of each disk, from 5 GiB to 50 GiB
+- **Default:** 10% of each disk, from 5 GiB to 50 GiB, and at most a quarter of the disk
 - **Set with:** `MBX_GC_MIN_FREE_SIZE`
 
 Free space to keep on the disks that hold the cache directory and managed targets, or `"none"`.
@@ -287,9 +314,9 @@ It also caps each whole request mbx makes to download a managed linker.
 - **Default:** `90s`
 - **Set with:** `MBX_HTTP_READ_STALL_BUDGET`
 
-Wall-clock time a build may lose to failed reads from a cache server.
+Wall-clock time a build may lose to failed reads from the remote cache.
 
-Once it is spent, the build stops reading from the remote and compiles instead. `0` keeps reading however long it takes. Has no effect on an `s3://` remote.
+Once it is spent, the build stops reading from the remote and compiles instead. `0` keeps reading however long it takes. Applies to cache servers and `s3://` remotes alike.
 
 ### `http.retries`
 
@@ -307,7 +334,7 @@ How many times to retry a remote cache request after a transient failure.
 
 Connect timeout, and how long a remote cache request may wait for data.
 
-A response must begin within this time of its request starting, so an upload's whole body has to be sent within it. After that, the clock restarts whenever response bytes arrive: a long download keeps going while data flows and fails only after this long with none. `http.download_timeout` caps a whole blob download, retries included. A connection to a remote cache gets a tenth less than this to open, and at most one second less, so that one which never opens is reported as a failed connection and not as a slow response. Managed linker downloads use this setting only as their connect timeout.
+A response must begin within this time of its request starting. After that, the clock restarts whenever response bytes arrive: a long download keeps going while data flows and fails only after this long with none. Blob uploads work the same way in the other direction: they may take any length of time while the server keeps accepting data, and fail after this long without it accepting more or answering. `http.download_timeout` caps a whole blob download, retries included. A connection to a remote cache gets a tenth less than this to open, and at most one second less, so that one which never opens is reported as a failed connection and not as a slow response. Managed linker downloads use this setting only as their connect timeout.
 
 ### `http.write_stall_budget`
 
@@ -315,9 +342,9 @@ A response must begin within this time of its request starting, so an upload's w
 - **Default:** `30s`
 - **Set with:** `MBX_HTTP_WRITE_STALL_BUDGET`
 
-Wall-clock time a build may lose to failed uploads to a cache server.
+Wall-clock time a build may lose to failed uploads to the remote cache.
 
-Each failed attempt (a timeout, a refused connection, a 5xx) counts against it, including the attempts of uploads already in flight. Once it is spent, the build stops uploading and finishes without the remote, so a server that is down costs about one timeout instead of one per uploaded object. `0` keeps uploading however long it takes. Has no effect on an `s3://` remote.
+Each failed attempt (a timeout, a refused connection, a 5xx) counts against it, including the attempts of uploads already in flight. Once it is spent, the build stops uploading and finishes without the remote, so a remote that is down costs about one timeout instead of one per uploaded object. `0` keeps uploading however long it takes. Applies to cache servers and `s3://` remotes alike.
 
 ### `incremental`
 
@@ -335,9 +362,9 @@ mbx stops forcing `CARGO_INCREMENTAL=0`, so Cargo's profiles decide: by default,
 - **Default:** `true`
 - **Set with:** `MBX_LEARNED_INCREMENTAL`
 
-Use private incremental state for crates whose sources keep changing.
+Use private incremental state for workspace crates and for crates whose sources keep changing.
 
-A workspace crate qualifies on its first source edit; any other crate after three consecutive misses with changed sources. A qualifying crate's outputs, and those of crates that link them, stay out of the shared cache. Off in CI (`CI` set to `1`, `true`, or `yes`), while `incremental` or `eager_incremental` is in effect, and for compilations selected for verification by `MBX_VERIFY` or `verify_sample_rate`. Not used for compiles that use LTO or are optimized at any opt-level above 0 (1, 2, 3, `s`, or `z`), where rustc's incremental local ThinLTO can produce rlibs that do not link. A profile with `lto = "off"` or `codegen-units = 1` stays eligible; Cargo's default `lto = false` does not.
+A workspace crate compiles with state the first time a checkout compiles it, and that result is stored without the state. From its first source edit, its outputs and those of crates that link them stay out of the shared cache. Any other crate keeps state after three consecutive misses with changed sources. Off in CI (`CI` set to `1`, `true`, or `yes`), while `incremental` or `eager_incremental` is in effect, and for compilations selected for verification by `MBX_VERIFY` or `verify_sample_rate`. Not used for compiles that use LTO or are optimized at any opt-level above 0 (1, 2, 3, `s`, or `z`), where rustc's incremental local ThinLTO can produce rlibs that do not link. A profile with `lto = "off"` or `codegen-units = 1` stays eligible; Cargo's default `lto = false` does not.
 
 ### `linker.default`
 
@@ -666,7 +693,7 @@ A crate rebuilt in a second checkout then comes out byte-identical, so its depen
 
 Carry workspace crates' incremental state inside cached results.
 
-On by default in CI (`CI` or `GITHUB_ACTIONS` set to `1`, `true`, or `yes`) and off elsewhere; `true` turns it on anywhere and `false` off anywhere. It turns on `eager_incremental`, with the same limits, and changes what an eligible crate stores: the result of compiling it with private state is stored under a key of its own, with the finished incremental session attached. A later build at the same workspace path that misses fetches the state of the previous result and compiles from it. A hit restores the outputs only, and the state is never downloaded unless a compile needs it. State recorded at another workspace path is not used. A state that cannot be used never fails the build. Off under `MBX_VERIFY`. This may also be set in workspace `.mbx.toml`; the environment variable wins.
+On by default in CI (`CI` or `GITHUB_ACTIONS` set to `1`, `true`, or `yes`) and off elsewhere; `true` turns it on anywhere and `false` off anywhere. It turns on `eager_incremental`, with the same limits, and changes what an eligible crate stores: the result of compiling it with private state is stored under a key of its own, with the finished incremental session attached. A later build at the same workspace path that misses fetches the state of the previous result and compiles from it. A hit restores the outputs only, and the state is never downloaded unless a compile needs it. State recorded at another workspace path is not used. A state that cannot be used never fails the build. Off under `MBX_VERIFY`. Outside CI, `false` also keeps `learned_incremental` from compiling a workspace crate with state the first time, so nothing compiled with state is stored. This may also be set in workspace `.mbx.toml`; the environment variable wins.
 
 ### `shims_dir`
 

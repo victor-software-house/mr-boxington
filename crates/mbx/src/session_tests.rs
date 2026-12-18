@@ -5,7 +5,7 @@ use super::shims::{ShimLease, first_in_path};
 use super::shims::{binary_identity, installation_identity};
 use super::shims::{is_shim_directory, mark_shim_directory};
 use super::*;
-use crate::config::SummaryStyle;
+use crate::config::{SummaryStyle, SweepTriggers};
 
 #[test]
 fn low_disk_session_settings_require_an_explicit_session_policy() {
@@ -16,11 +16,16 @@ fn low_disk_session_settings_require_an_explicit_session_policy() {
             .to_string_lossy()
             .into_owned()
     };
+    let triggers = SweepTriggers {
+        min_free: Some(crate::config::MinFree::Bytes(90)),
+        max_growth_bytes: Some(4096),
+    };
     assert_eq!(
-        session_gc_environment(&config, Some(crate::config::MinFree::Bytes(90))),
+        session_gc_environment(&config, triggers),
         vec![
             (GC_AUTO_ENV.to_string(), "1".to_string()),
             (GC_MIN_FREE_ENV.to_string(), "90".to_string()),
+            (GC_MAX_GROWTH_ENV.to_string(), "4096".to_string()),
             (GC_CACHE_DIR_ENV.to_string(), absolute(Path::new("/cache"))),
             (
                 GC_TARGET_ROOT_ENV.to_string(),
@@ -33,30 +38,58 @@ fn low_disk_session_settings_require_an_explicit_session_policy() {
         ]
     );
     assert_eq!(
-        low_disk_min_free_from_environment(None, Some("90")),
+        sweep_triggers_from_environment(None, Some("90"), Some("4096")),
         None,
         "a persistent wrapper has no session setting"
     );
     assert_eq!(
-        low_disk_min_free_from_environment(Some("0"), Some("90")),
+        sweep_triggers_from_environment(Some("0"), Some("90"), Some("4096")),
         None,
         "gc.auto=false is carried through the session"
     );
     assert_eq!(
-        low_disk_min_free_from_environment(Some("1"), None),
+        sweep_triggers_from_environment(Some("1"), None, None),
         None,
-        "a missing floor leaves the hook disabled"
+        "a missing floor and growth limit leave the hook disabled"
     );
     assert_eq!(
-        low_disk_min_free_from_environment(Some("1"), Some("share")),
-        Some(crate::config::MinFree::ShareOfDisk)
+        sweep_triggers_from_environment(Some("1"), Some(""), Some("")),
+        None,
+        "both settings off, as a session writes them"
     );
+    assert_eq!(
+        sweep_triggers_from_environment(Some("1"), Some("share"), Some("")),
+        Some(SweepTriggers {
+            min_free: Some(crate::config::MinFree::ShareOfDisk),
+            max_growth_bytes: None,
+        })
+    );
+    assert_eq!(
+        sweep_triggers_from_environment(Some("1"), Some(""), Some("4096")),
+        Some(SweepTriggers {
+            min_free: None,
+            max_growth_bytes: Some(4096),
+        }),
+        "the growth limit alone keeps the hook"
+    );
+    assert_eq!(
+        sweep_triggers_from_environment(Some("1"), Some("90"), Some("lots")),
+        Some(triggers_without_growth()),
+        "a malformed limit turns off only its own check"
+    );
+}
+
+fn triggers_without_growth() -> SweepTriggers {
+    SweepTriggers {
+        min_free: Some(crate::config::MinFree::Bytes(90)),
+        max_growth_bytes: None,
+    }
 }
 
 #[test]
 fn low_disk_session_cache_dir_is_absolute_for_shims() {
     let config = Config::for_test(Path::new("relative-cache"));
-    let environment = session_gc_environment(&config, None);
+    let environment = session_gc_environment(&config, SweepTriggers::default());
     let cache_dir = environment
         .iter()
         .find_map(|(name, value)| (name == GC_CACHE_DIR_ENV).then_some(value));
@@ -72,7 +105,7 @@ fn low_disk_session_cache_dir_is_absolute_for_shims() {
 fn low_disk_session_target_root_is_absolute_for_shims() {
     let mut config = Config::for_test(Path::new("cache"));
     config.target.root = PathBuf::from("relative-targets");
-    let environment = session_gc_environment(&config, None);
+    let environment = session_gc_environment(&config, SweepTriggers::default());
     let target_root = environment
         .iter()
         .find_map(|(name, value)| (name == GC_TARGET_ROOT_ENV).then_some(value));
@@ -247,6 +280,7 @@ fn test_config(cache_dir: &Path) -> Config {
         compiler_warm: None,
         share_out_dir: false,
         restore_hardlink: true,
+        build_servers: Vec::new(),
         store_hardlink: None,
         share_workspace_root: false,
         build_script_execution: false,
@@ -486,6 +520,47 @@ async fn a_session_with_no_shim_connection_does_not_load_a_manifest() {
     run.commit().await.unwrap();
     assert!(session.task.initialized.get().is_none());
     assert_eq!(session.finish().await.unwrap().predictions_loaded, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn finishing_waits_for_the_manifest_load_that_is_running() {
+    let cache = tempfile::tempdir().unwrap();
+    let session_dir = tempfile::tempdir().unwrap();
+    let config = test_config(cache.path());
+    let session = CacheSession::start(session_dir.path(), &config)
+        .await
+        .unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    session
+        .begin(
+            workspace.path(),
+            &workspace.path().join("target"),
+            &["build".to_string()],
+            &mut BTreeMap::new(),
+        )
+        .await
+        .unwrap();
+    // Stand in for the load `begin` started with one that says when it is
+    // running, then stays inside one poll, where cancelling cannot take effect.
+    let (started, running) = tokio::sync::oneshot::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let load = tokio::spawn(async move {
+        started.send(()).unwrap();
+        released.recv().unwrap();
+    });
+    let begun = session.manifest_load.lock().unwrap().replace(load);
+    begun
+        .expect("begin keeps the load it starts")
+        .await
+        .unwrap();
+    running.await.unwrap();
+
+    let mut finish = std::pin::pin!(session.finish());
+    let early = tokio::time::timeout(std::time::Duration::from_millis(200), &mut finish).await;
+    assert!(early.is_err(), "the session finished under a running load");
+
+    release.send(()).unwrap();
+    finish.await.unwrap();
 }
 
 #[test]
@@ -1625,11 +1700,34 @@ fn the_incremental_state_line_appears_only_when_state_moved() {
     });
     let line = shared_state_summary(&stats).unwrap();
     assert!(
-        line.starts_with("mbx[cache]: incremental state: 2 compilations started from fetched state (2.0 KiB fetched"),
+        line.starts_with("mbx[cache]: incremental state: 0 compilations started from this checkout's earlier state, 2 from fetched state (2.0 KiB fetched"),
         "{line}"
     );
-    assert!(line.contains("; 1 units packed"), "{line}");
+    assert!(line.contains(", 0 started empty; 1 units packed"), "{line}");
     assert!(ci_summary(&stats).contains(&line));
+}
+
+/// On a persistent CI volume a crate starts from the state the checkout kept,
+/// nothing is fetched, and with shared incremental state off nothing is packed
+/// either. The line used to be left out then, and when something was packed it
+/// read "0 compilations started from fetched state", as though no compilation
+/// had reused any state.
+#[test]
+fn the_incremental_state_line_counts_the_checkouts_own_state() {
+    let stats = agent_stats(|stats| {
+        stats.private_state_existing_compilations = 9;
+        stats.private_state_cold_compilations = 2;
+    });
+    let line = shared_state_summary(&stats).unwrap();
+    assert!(
+        line.starts_with("mbx[cache]: incremental state: 9 compilations started from this checkout's earlier state, 0 from fetched state ("),
+        "{line}"
+    );
+    assert!(line.contains(", 2 started empty; 0 units packed"), "{line}");
+    assert!(ci_summary(&stats).contains(&line));
+    let report = serde_json::to_value(StatsReport::from(&stats)).unwrap();
+    assert_eq!(report["private_state_existing_compilations"], 9);
+    assert_eq!(report["private_state_cold_compilations"], 2);
 }
 
 #[test]
@@ -2451,6 +2549,102 @@ fn transparent_wrapped_compiles_do_not_count_samples_and_clippy_has_its_own_mode
 }
 
 #[test]
+fn scheduler_progress_preserves_compiler_stderr_without_a_live_session() {
+    const CHILD: &str = "MBX_TEST_PROGRESS_STDERR_CHILD";
+    if let Some(mode) = std::env::var_os(CHILD) {
+        if mode == "reserved" {
+            reserve_stderr_for_compiler();
+        }
+        report_shim_progress("scheduler progress regression marker");
+        diagnostics::wait_for_progress_delivery();
+        return;
+    }
+    let directory = tempfile::tempdir().unwrap();
+    for socket in [
+        None,
+        Some(OsString::new()),
+        Some(directory.path().join("missing.sock").into_os_string()),
+    ] {
+        for mode in ["reserved", "terminal"] {
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            command.args(["--exact", "session::tests::scheduler_progress_preserves_compiler_stderr_without_a_live_session", "--nocapture"])
+                .current_dir(directory.path()).env(CHILD, mode).env_remove(SOCKET_ENV);
+            if let Some(socket) = &socket {
+                command.env(SOCKET_ENV, socket);
+            }
+            let output = command.output().unwrap();
+            assert!(output.status.success(), "{output:?}");
+            let stderr = String::from_utf8(output.stderr).unwrap();
+            assert_eq!(
+                stderr.contains("scheduler progress regression marker"),
+                mode == "terminal",
+                "socket={socket:?}, {mode}: {stderr}"
+            );
+        }
+    }
+}
+
+#[test]
+fn session_progress_uses_the_inline_display_capture_without_event_recording() {
+    const CHILD: &str = "MBX_TEST_PROGRESS_CAPTURE_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        let directory = tempfile::tempdir().unwrap();
+        let capture = crate::logging::Capture::start();
+        let session_dir = tempfile::tempdir().unwrap();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let config = test_config(directory.path());
+            assert!(!config.events);
+            let session = CacheSession::start(session_dir.path(), &config)
+                .await
+                .unwrap();
+            let socket = OsString::from(&session.socket);
+            let responses = std::thread::spawn(move || {
+                request_agent_at(
+                    &socket,
+                    &[AgentRequest::RecordDebug {
+                        target: "mbx::scheduler-progress".into(),
+                        message: "queue position 2 of 3".into(),
+                    }],
+                )
+            })
+            .join()
+            .unwrap()
+            .unwrap();
+            assert!(matches!(
+                responses.as_slice(),
+                [AgentResponse::DebugRecorded]
+            ));
+            session.finish().await.unwrap();
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut output = Vec::new();
+        while !output.contains(&b'\n') && std::time::Instant::now() < deadline {
+            output.extend(capture.drain());
+            std::thread::yield_now();
+        }
+        assert_eq!(
+            String::from_utf8(output).unwrap(),
+            "mbx[warning]: queue position 2 of 3\n"
+        );
+        return;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "session::tests::session_progress_uses_the_inline_display_capture_without_event_recording", "--nocapture"])
+        .env(CHILD, "1").env("MBX_LOG", "off").output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        !String::from_utf8(output.stderr)
+            .unwrap()
+            .contains("queue position")
+    );
+}
+
+#[test]
 fn rustc_shim_entry_reserves_stderr_before_reporting_diagnostics() {
     const CHILD: &str = "MBX_TEST_RUSTC_WARNING_CHILD";
     if std::env::var_os(CHILD).is_some() {
@@ -2482,5 +2676,151 @@ fn rustc_shim_entry_reserves_stderr_before_reporting_diagnostics() {
     assert!(
         !stderr.contains("warning after rustc shim entry"),
         "{stderr}"
+    );
+}
+
+#[test]
+fn only_a_build_recording_for_an_export_group_leases_the_store() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = directory.path();
+    let contents = b"compiled a moment ago";
+    let digest = mbx_cache_core::CacheDigest::blake3(contents);
+    mbx_cache_core::LocalCas::new(store)
+        .store_bytes(&digest, contents)
+        .unwrap();
+
+    assert!(matches!(export_run_lease(store, None), (None, None)));
+    assert!(
+        !store.join("build-receipts").exists(),
+        "a build with no export group leaves no lease file behind"
+    );
+
+    let (group, lease) = export_run_lease(store, Some("github-run-42/job".to_owned()));
+    assert_eq!(group.as_deref(), Some("github-run-42/job"));
+    assert!(lease.is_some());
+    let swept = crate::store::gc_for_free_space(store, 0, Default::default()).unwrap();
+    assert!(
+        swept.export_run_active,
+        "a low-disk sweep sees the running build"
+    );
+    assert_eq!(swept.collected.removed_objects, 0);
+}
+
+#[test]
+fn a_build_without_a_lease_does_not_record_for_grouped_export() {
+    let directory = tempfile::tempdir().unwrap();
+    // This is not a usable store. Trying to open the lease must fail even
+    // on a machine where the tests run with elevated filesystem access.
+    let store = directory.path().join("store");
+    std::fs::write(&store, b"not a directory").unwrap();
+
+    let (group, lease) = export_run_lease(&store, Some("github-run-42/job".to_owned()));
+
+    assert!(group.is_none());
+    assert!(lease.is_none());
+}
+
+/// Two installations sharing a shim directory, as two mbx versions installed
+/// side by side by a version manager are, hand a build the same compiler path,
+/// so updating mbx does not change `HOST_CC` and rerun every C build script.
+/// Each build still reaches its own installation through the variable the
+/// session sets, and a recorded path keeps working outside any build as long
+/// as one installation does.
+#[cfg(unix)]
+#[test]
+fn every_installation_hands_a_build_the_same_native_shim_path() {
+    use std::os::unix::fs::PermissionsExt;
+    let directory = tempfile::tempdir().unwrap();
+    let shims = directory.path().join("shim's dir");
+    let mut installations = Vec::new();
+    let mut handed = Vec::new();
+    for name in ["old", "new"] {
+        // Stands in for the mbx binary: says which installation ran.
+        let executable = directory.path().join(format!("{name} install/mbx"));
+        std::fs::create_dir_all(executable.parent().unwrap()).unwrap();
+        std::fs::write(&executable, format!("#!/bin/sh\necho {name} \"$@\"\n")).unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let installation = shims.join("native").join(name);
+        std::fs::create_dir_all(&installation).unwrap();
+        let native = NativeShims::new(&shims, installation.clone());
+        handed.push(native.install(&executable, CC_SHIM_STEM).unwrap());
+        assert_eq!(
+            native.environment(),
+            Some((
+                shims::NATIVE_SHIMS_ENV.to_string(),
+                installation.to_string_lossy().into_owned()
+            ))
+        );
+        installations.push((installation, executable));
+    }
+    assert_eq!(handed[0], handed[1], "the path a build sees must not move");
+    assert!(handed[0].starts_with(&shims));
+    assert!(is_shim_directory(handed[0].parent().unwrap()));
+    assert!(
+        installations[0].0.join(CC_SHIM_STEM).is_symlink(),
+        "each installation keeps its own link"
+    );
+
+    let run = |native_dir: Option<&Path>| {
+        let mut command = std::process::Command::new(&handed[0]);
+        command
+            .args(["-c", "it's.c"])
+            .env_remove(shims::NATIVE_SHIMS_ENV);
+        if let Some(native_dir) = native_dir {
+            command.env(shims::NATIVE_SHIMS_ENV, native_dir);
+        }
+        command.output().unwrap()
+    };
+    for (expected, (installation, _)) in ["old", "new"].iter().zip(&installations) {
+        let output = run(Some(installation));
+        assert!(output.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            format!("{expected} -c it's.c\n"),
+            "a build reaches the installation running it"
+        );
+    }
+    // Outside a build, and once the installation that wrote it is gone.
+    std::fs::remove_file(&installations[1].1).unwrap();
+    let output = run(None);
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "old -c it's.c\n");
+    let output = run(Some(&installations[1].0));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "old -c it's.c\n",
+        "a build whose installation lost the shim still compiles"
+    );
+    std::fs::remove_file(&installations[0].1).unwrap();
+    let output = run(None);
+    assert_eq!(output.status.code(), Some(127));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("no installed mbx provides mbx-c"));
+}
+
+/// A shim directory on a `noexec` mount cannot run a script, though the
+/// symlinks build scripts were given before forwarders existed ran fine there
+/// because they execute from the mbx binary's own mount. Such a build keeps
+/// the per-installation path. A forwarder that cannot be executed stands in
+/// for that mount here.
+#[cfg(unix)]
+#[test]
+fn a_forwarder_that_cannot_run_hands_out_the_installation_path() {
+    use std::os::unix::fs::PermissionsExt;
+    let directory = tempfile::tempdir().unwrap();
+    let shims = directory.path().join("shims");
+    let executable = directory.path().join("mbx");
+    std::fs::write(&executable, "#!/bin/sh\n").unwrap();
+    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let installation = shims.join("native").join("one");
+    std::fs::create_dir_all(&installation).unwrap();
+    let native = NativeShims::new(&shims, installation.clone());
+    let forwarder = native.install(&executable, CC_SHIM_STEM).unwrap();
+    assert!(shims::runnable(&forwarder));
+    assert_ne!(forwarder, installation.join(CC_SHIM_STEM));
+
+    std::fs::set_permissions(&forwarder, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(!shims::runnable(&forwarder));
+    assert_eq!(
+        native.install(&executable, CC_SHIM_STEM).unwrap(),
+        installation.join(CC_SHIM_STEM)
     );
 }

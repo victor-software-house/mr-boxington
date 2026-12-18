@@ -185,6 +185,12 @@ fn resolve_target(
     }
 }
 
+/// Validate a selector's syntax without finding or installing its linker, so
+/// a configuration can be refused before a build depends on it.
+pub(crate) fn validate_selector(value: &str) -> Result<()> {
+    Spec::parse(value).map(|_| ())
+}
+
 /// Validate a selector supplied by repository-owned workspace policy.
 pub(crate) fn validate_workspace_selector(value: &str) -> Result<()> {
     match Spec::parse(value)? {
@@ -522,9 +528,7 @@ fn rust_lld(target: Option<&str>, cache_dir: &Path, cargo_arguments: &[String]) 
 }
 
 pub(crate) fn cargo_profile(arguments: &[String]) -> String {
-    let mut arguments = arguments
-        .iter()
-        .take_while(|argument| argument.as_str() != "--");
+    let mut arguments = mbx_cache_cargo::cargo_arguments(arguments).iter();
     let mut subcommand = None;
     let mut profile = None;
     let mut debug = false;
@@ -569,9 +573,7 @@ pub(crate) fn cargo_profile(arguments: &[String]) -> String {
 /// Collect repeated Cargo target flags, stopping before program arguments.
 pub(crate) fn cargo_targets(arguments: &[String]) -> Vec<String> {
     let mut targets = Vec::new();
-    let mut arguments = arguments
-        .iter()
-        .take_while(|argument| argument.as_str() != "--");
+    let mut arguments = mbx_cache_cargo::cargo_arguments(arguments).iter();
     while let Some(argument) = arguments.next() {
         let value = if argument == "--target" {
             arguments.next().cloned()

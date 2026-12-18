@@ -4,21 +4,21 @@
   "revision": "fc29ead1456ba7c1f62826c284126410a4014b00",
   "toolchain": "1.94.0",
   "platform": "Linux-7.1.4-x86_64-with-glibc2.39",
-  "runner": "nsc-runner-da58b12ru280a",
+  "runner": "nsc-runner-vosf87jrhvauu",
   "filesystem": {
-    "path": "/tmp/mbx-real-world-8cdbmfen",
+    "path": "/tmp/mbx-real-world-9n8xobny",
     "source": "overlay",
     "type": "overlay",
-    "options": "rw,relatime,lowerdir=/disk/extra0,upperdir=/namespace/containers/rootfs/skv4acs5kvvli/fs,workdir=/namespace/containers/rootfs/skv4acs5kvvli/work,uuid=on",
+    "options": "rw,relatime,lowerdir=/disk/extra0,upperdir=/namespace/containers/rootfs/d7a6m71o5pq1c/fs,workdir=/namespace/containers/rootfs/d7a6m71o5pq1c/work,uuid=on",
     "clones": false
   },
-  "workflow_run": "35910301201",
-  "commit": "ce7be66415169e32578ec6dd27fcdd98af1f2967",
+  "workflow_run": "49686412380",
+  "commit": "e591fc2e97685443d0d24d58ea29f0174add2b06",
   "versions": {
-    "mbx": "1.17.0",
+    "mbx": "2.1.0",
     "cargo": "cargo 1.94.0 (85eff7c80 2026-01-15)",
     "rustc": "rustc 1.94.0 (4a4ef493e 2026-03-02)",
-    "kache": "kache 0.26.3"
+    "kache": "kache 2.5.1"
   },
   "passed": true,
   "failures": [],
@@ -30,41 +30,112 @@
       "results": [
         {
           "tool": "mbx",
-          "wall_duration_ns": 1254526143,
+          "wall_duration_ns": 1401739173,
           "trials": 3,
           "wall_durations_ns": [
-            1344075613,
-            1250729363,
-            1254526143
+            1418267140,
+            1285582668,
+            1401739173
           ],
           "stats": {
-            "lookups": 354,
-            "hits": 354,
+            "lookups": 353,
+            "hits": 353,
             "misses": 0,
-            "unconsulted": 0,
-            "predictions_loaded": 933,
-            "restored_output_files": 1665,
-            "restored_output_bytes": 1340948359,
+            "unconsulted": 1,
+            "predictions_loaded": 930,
+            "restored_output_files": 1660,
+            "restored_output_bytes": 1341165130,
             "reflinked_output_files": 0,
             "reflinked_output_bytes": 0,
-            "hardlinked_output_files": 567,
-            "hardlinked_output_bytes": 1283065651,
-            "copied_output_files": 1098,
-            "copied_output_bytes": 58399272
+            "hardlinked_output_files": 565,
+            "hardlinked_output_bytes": 1117584387,
+            "copied_output_files": 1095,
+            "copied_output_bytes": 224101717
           }
         },
         {
           "tool": "kache",
-          "wall_duration_ns": 1193357230,
+          "wall_duration_ns": 1443532166,
           "trials": 3,
           "wall_durations_ns": [
-            1213655295,
-            1193357230,
-            1063000717
+            1443532166,
+            1438736006,
+            1666190916
           ]
         }
       ],
       "skipped": []
+    },
+    {
+      "scenario": "worktree",
+      "description": "first build in a second git worktree at the same commit, with a warm local store and each tool's default target placement",
+      "kind": "build",
+      "results": [
+        {
+          "tool": "cargo",
+          "wall_duration_ns": 19598796133,
+          "trials": 3,
+          "wall_durations_ns": [
+            18673675675,
+            20365904262,
+            19598796133
+          ]
+        },
+        {
+          "tool": "mbx",
+          "wall_duration_ns": 1750818528,
+          "trials": 3,
+          "wall_durations_ns": [
+            1750818528,
+            1672580735,
+            1792476480
+          ],
+          "stats": {
+            "lookups": 353,
+            "hits": 353,
+            "misses": 0,
+            "unconsulted": 1,
+            "predictions_loaded": 930,
+            "restored_output_files": 1660,
+            "restored_output_bytes": 1341165154,
+            "reflinked_output_files": 0,
+            "reflinked_output_bytes": 0,
+            "hardlinked_output_files": 565,
+            "hardlinked_output_bytes": 1117584387,
+            "copied_output_files": 1095,
+            "copied_output_bytes": 224119581,
+            "compiler": {
+              "unconsulted": {
+                "invocations": 1,
+                "duration_ns": 6607480
+              }
+            },
+            "wrapper_phases_ns": {
+              "blob_transfer": 611828658,
+              "key": 992417200,
+              "lookup": 58603465,
+              "restore": 380420402,
+              "startup": 19553498,
+              "unattributed": 525466580
+            },
+            "bypasses": {
+              "build-script-always-rerun": 1
+            }
+          }
+        },
+        {
+          "tool": "kache",
+          "wall_duration_ns": 650200662,
+          "trials": 3,
+          "wall_durations_ns": [
+            936660616,
+            634034700,
+            650200662
+          ]
+        }
+      ],
+      "skipped": [],
+      "baseline": "uncached baseline"
     },
     {
       "scenario": "commit",
@@ -73,47 +144,47 @@
       "results": [
         {
           "tool": "cargo",
-          "wall_duration_ns": 18876873681,
+          "wall_duration_ns": 18614143858,
           "trials": 3,
           "wall_durations_ns": [
-            19137816630,
-            18279490596,
-            18876873681
+            18614143858,
+            19493233516,
+            18354785165
           ]
         },
         {
           "tool": "mbx",
-          "wall_duration_ns": 9229066562,
+          "wall_duration_ns": 4746330155,
           "trials": 3,
           "wall_durations_ns": [
-            9313478745,
-            8463068971,
-            9229066562
+            4746330155,
+            4461167482,
+            4947276476
           ],
           "stats": {
-            "lookups": 354,
-            "hits": 353,
+            "lookups": 353,
+            "hits": 352,
             "misses": 1,
-            "unconsulted": 0,
-            "predictions_loaded": 933,
-            "restored_output_files": 1663,
-            "restored_output_bytes": 1184566551,
+            "unconsulted": 1,
+            "predictions_loaded": 930,
+            "restored_output_files": 1658,
+            "restored_output_bytes": 1184567540,
             "reflinked_output_files": 0,
             "reflinked_output_bytes": 0,
-            "hardlinked_output_files": 566,
-            "hardlinked_output_bytes": 1126692267,
-            "copied_output_files": 1097,
-            "copied_output_bytes": 58390810
+            "hardlinked_output_files": 565,
+            "hardlinked_output_bytes": 1117584387,
+            "copied_output_files": 1093,
+            "copied_output_bytes": 67504079
           }
         },
         {
           "tool": "kache",
-          "wall_duration_ns": 9578189837,
+          "wall_duration_ns": 7956559622,
           "trials": 3,
           "wall_durations_ns": [
-            9919707027,
-            9578189837,
-            8633364918
+            7956559622,
+            7811478039,
+            7979891186
           ]
         }
       ],
@@ -127,51 +198,51 @@
       "results": [
         {
           "tool": "cargo",
-          "wall_duration_ns": 2427332144,
+          "wall_duration_ns": 2431531171,
           "trials": 3,
           "wall_durations_ns": [
-            2533589662,
-            2427332144,
-            2291186453
+            2295722854,
+            2439468945,
+            2431531171
           ],
-          "warmup_wall_duration_ns": 2239737529
+          "warmup_wall_duration_ns": 2764216020
         },
         {
           "tool": "mbx",
-          "wall_duration_ns": 2360601510,
+          "wall_duration_ns": 2380195081,
           "trials": 3,
           "wall_durations_ns": [
-            2360601510,
-            2236855291,
-            2590779639
+            2380195081,
+            2599743354,
+            2372526294
           ],
-          "warmup_wall_duration_ns": 9084354400,
+          "warmup_wall_duration_ns": 2520346697,
           "stats": {
             "lookups": 2,
-            "hits": 2,
-            "misses": 0,
-            "unconsulted": 0,
-            "predictions_loaded": 933,
-            "restored_output_files": 7,
-            "restored_output_bytes": 9172484,
+            "hits": 1,
+            "misses": 1,
+            "unconsulted": 1,
+            "predictions_loaded": 930,
+            "restored_output_files": 2,
+            "restored_output_bytes": 9168183,
             "reflinked_output_files": 0,
             "reflinked_output_bytes": 0,
-            "hardlinked_output_files": 1,
-            "hardlinked_output_bytes": 9117560,
-            "copied_output_files": 5,
-            "copied_output_bytes": 54659
+            "hardlinked_output_files": 0,
+            "hardlinked_output_bytes": 0,
+            "copied_output_files": 1,
+            "copied_output_bytes": 9167928
           }
         },
         {
           "tool": "kache",
-          "wall_duration_ns": 2285561722,
+          "wall_duration_ns": 2768920753,
           "trials": 3,
           "wall_durations_ns": [
-            2285561722,
-            2247452693,
-            2714277922
+            2514341946,
+            2934334778,
+            2768920753
           ],
-          "warmup_wall_duration_ns": 9336177197
+          "warmup_wall_duration_ns": 9754395592
         }
       ],
       "skipped": [],
@@ -184,37 +255,37 @@
       "results": [
         {
           "tool": "mbx-sequential",
-          "wall_duration_ns": 50680034718,
-          "peak_compilers": 32,
-          "min_available_bytes": 62509035520,
+          "wall_duration_ns": 51086777811,
+          "peak_compilers": 31,
+          "min_available_bytes": 62502801408,
           "permits": null,
           "trials": 3,
           "wall_durations_ns": [
-            46929744500,
-            50680034718,
-            51272198642
+            53306923546,
+            51086777811,
+            49447468095
           ],
           "stats": {
-            "hits": 49,
+            "hits": 8,
             "reflinked_output_files": 0,
             "reflinked_output_bytes": 0,
-            "hardlinked_output_files": 10,
-            "hardlinked_output_bytes": 23441920,
-            "copied_output_files": 15,
-            "copied_output_bytes": 163977
+            "hardlinked_output_files": 0,
+            "hardlinked_output_bytes": 0,
+            "copied_output_files": 0,
+            "copied_output_bytes": 0
           }
         },
         {
           "tool": "mbx-unscheduled",
-          "wall_duration_ns": 48189379187,
-          "peak_compilers": 162,
-          "min_available_bytes": 53271658496,
+          "wall_duration_ns": 42233051340,
+          "peak_compilers": 156,
+          "min_available_bytes": 54053715968,
           "permits": null,
           "trials": 3,
           "wall_durations_ns": [
-            46086461687,
-            48189379187,
-            50228148006
+            42233051340,
+            41964990563,
+            42832670711
           ],
           "stats": {
             "hits": 12,
@@ -228,24 +299,24 @@
         },
         {
           "tool": "mbx",
-          "wall_duration_ns": 39167488349,
-          "peak_compilers": 32,
-          "min_available_bytes": 61637386240,
+          "wall_duration_ns": 25559280926,
+          "peak_compilers": 30,
+          "min_available_bytes": 60812673024,
           "permits": 32,
           "trials": 3,
           "wall_durations_ns": [
-            39302048175,
-            39167488349,
-            37003390789
+            25621141304,
+            25116644285,
+            25559280926
           ],
           "stats": {
-            "hits": 3402,
+            "hits": 4278,
             "reflinked_output_files": 0,
             "reflinked_output_bytes": 0,
-            "hardlinked_output_files": 3824,
-            "hardlinked_output_bytes": 3624569276,
-            "copied_output_files": 1400,
-            "copied_output_bytes": 7510025
+            "hardlinked_output_files": 4700,
+            "hardlinked_output_bytes": 3493486196,
+            "copied_output_files": 1381,
+            "copied_output_bytes": 7471204
           }
         }
       ],
