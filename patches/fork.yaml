@@ -50,6 +50,21 @@ patches:
     drop_when: Upstream mbx forwards --edition on rustdoc --merge=finalize.
     scope:
       - crates/mbx/src/rustdoc.rs
+  - name: target-adopt-recorded-view
+    layer: source
+    purpose: >-
+      Allow adopting an existing target directory when the managed view is already
+      recorded for the same workspace, avoiding repeated ENOTEMPTY warnings by linking
+      empty target directories directly to the warm view and atomically retiring stale
+      recorded views before moving non-empty outputs.
+    upstream_status: not-submitted
+    drop_when: >-
+      Upstream mbx handles adopting an existing target directory when a recorded
+      managed view already exists for the same workspace without emitting ENOTEMPTY
+      warnings.
+    scope:
+      - crates/mbx/src/target.rs
+      - crates/mbx/src/target_tests.rs
   - name: fork-tooling
     layer: tooling
     purpose: >-

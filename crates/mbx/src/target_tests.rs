@@ -1007,6 +1007,76 @@ fn an_occupied_view_leaves_the_outputs_where_they_are() {
     assert!(!view_record_path(&config.target.root, &workspace).exists());
 }
 
+#[test]
+fn adopting_an_empty_target_links_to_the_existing_recorded_view() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = test_config(directory.path(), true);
+    let workspace = checkout(directory.path(), "project");
+    let target = workspace.join("target");
+    let managed = view_dir(&config.target.root, &workspace);
+    std::fs::create_dir_all(&managed).unwrap();
+    std::fs::write(managed.join("artifact"), b"warm cache").unwrap();
+    record_view(&config.target.root, &workspace).unwrap();
+    std::fs::create_dir_all(&target).unwrap();
+
+    let outcome = adopt_existing(&config, &workspace, &target, false).unwrap();
+
+    assert_eq!(outcome.managed.as_deref(), Some(managed.as_path()));
+    assert_eq!(outcome.adopted_bytes, 0);
+    assert_eq!(std::fs::read_link(&target).unwrap(), managed);
+    assert_eq!(
+        std::fs::read(target.join("artifact")).unwrap(),
+        b"warm cache"
+    );
+}
+
+#[test]
+fn adopting_a_non_empty_target_replaces_the_stale_recorded_view() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = test_config(directory.path(), true);
+    let workspace = checkout(directory.path(), "project");
+    let target = workspace.join("target");
+    let managed = view_dir(&config.target.root, &workspace);
+    std::fs::create_dir_all(&managed).unwrap();
+    std::fs::write(managed.join("stale"), b"previous outputs").unwrap();
+    record_view(&config.target.root, &workspace).unwrap();
+    std::fs::create_dir_all(&target).unwrap();
+    std::fs::write(target.join("fresh"), b"new outputs").unwrap();
+
+    let outcome = adopt_existing(&config, &workspace, &target, false).unwrap();
+
+    assert_eq!(outcome.managed.as_deref(), Some(managed.as_path()));
+    assert_eq!(outcome.adopted_bytes, 11);
+    assert_eq!(std::fs::read_link(&target).unwrap(), managed);
+    assert_eq!(std::fs::read(target.join("fresh")).unwrap(), b"new outputs");
+    assert!(!managed.join("stale").exists());
+}
+
+#[test]
+fn declined_adoption_over_recorded_view_restores_both_directories() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = test_config(directory.path(), true);
+    let workspace = checkout(directory.path(), "project");
+    let target = workspace.join("target");
+    let managed = view_dir(&config.target.root, &workspace);
+    std::fs::create_dir_all(&managed).unwrap();
+    std::fs::write(managed.join("stale"), b"previous outputs").unwrap();
+    record_view(&config.target.root, &workspace).unwrap();
+    std::fs::create_dir_all(&target).unwrap();
+    std::fs::write(target.join("fresh"), b"new outputs").unwrap();
+
+    let outcome = adopt_existing_with(&config, &workspace, &target, false, || None).unwrap();
+
+    assert_eq!(outcome, AdoptionOutcome::default());
+    assert!(std::fs::symlink_metadata(&target).unwrap().is_dir());
+    assert_eq!(std::fs::read(target.join("fresh")).unwrap(), b"new outputs");
+    assert_eq!(
+        std::fs::read(managed.join("stale")).unwrap(),
+        b"previous outputs"
+    );
+    assert!(view_record_path(&config.target.root, &workspace).exists());
+}
+
 #[cfg(unix)]
 #[test]
 fn adopting_an_existing_target_never_follows_a_replacement_link() {

@@ -39,6 +39,6 @@ jobs:
       - name: Test mbx-cache-core
         run: cargo test --locked -p mbx-cache-core --lib
       - name: Test mbx unit tests
-        run: cargo test --locked -p mbx --lib -- rustdoc::tests config::tests remote::tests
+        run: cargo test --locked -p mbx --lib -- target::tests rustdoc::tests config::tests remote::tests
       - name: Test doctor
         run: cargo test --locked -p mbx --test doctor

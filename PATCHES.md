@@ -8,7 +8,8 @@ Base: `refs/tags/v2.6.1` (`0202e7ae1c801d3ad3ec9839fbaf9b3b62dc6dbd`)
 |--:|:--|:--|:--|:--|:--|
 | 1 | `s3-compact-transfers` | source | Default S3 remote cache uploads to zstd compression (level 3, Content-Encoding: zstd) on canonical layout v1, probe existing blobs and action results with HEAD before compressing or sending conditional PUTs to avoid Cloudflare R2 Class A 412 charges, and raise blob lifecycle renewal age to 24 hours. | not-submitted | Upstream mbx defaults S3 uploads to zstd and probes with HEAD before create-only PUTs. |
 | 2 | `rustdoc-finalize-edition` | source | Forward --edition on rustdoc --merge=finalize (defaulting to 2015 when absent) so nightly rustdoc does not warn once per documented crate. | not-submitted | Upstream mbx forwards --edition on rustdoc --merge=finalize. |
-| 3 | `fork-tooling` | tooling | Own fork policy, generated evidence, integration configuration, CI, and the GitHub Release of mbx through verctl under a -vsh prerelease version. | inappropriate: downstream-only fork maintenance | The downstream fork is retired. |
+| 3 | `target-adopt-recorded-view` | source | Allow adopting an existing target directory when the managed view is already recorded for the same workspace, avoiding repeated ENOTEMPTY warnings by linking empty target directories directly to the warm view and atomically retiring stale recorded views before moving non-empty outputs. | not-submitted | Upstream mbx handles adopting an existing target directory when a recorded managed view already exists for the same workspace without emitting ENOTEMPTY warnings. |
+| 4 | `fork-tooling` | tooling | Own fork policy, generated evidence, integration configuration, CI, and the GitHub Release of mbx through verctl under a -vsh prerelease version. | inappropriate: downstream-only fork maintenance | The downstream fork is retired. |
 
 ## Disabled
 
